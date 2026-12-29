@@ -1,11 +1,10 @@
 package game
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/xuedi/starraid-server/internal/catalog"
 )
 
 func TestSpawnGetDespawn(t *testing.T) {
@@ -57,18 +56,24 @@ func TestSpawnIDsUnique(t *testing.T) {
 
 func TestMoveTowardAndArrive(t *testing.T) {
 	w := New()
-	obj := w.SpawnFor() // at origin
-	// maxSpeed is 200 units/s; a 1s tick advances 200 units toward the target.
+	obj := w.SpawnFor() // at origin, armed dev skiff
+	// Dev spawns move at their derived maxSpeed (thrust/mass); read it rather than
+	// hardcoding, so the assertion survives loadout tuning.
+	speed := w.objects[obj.ID].attrs.maxSpeed
+	if speed <= 0 {
+		t.Fatalf("dev spawn should be mobile, got maxSpeed %v", speed)
+	}
+	step := int64(math.Round(speed))
 	w.SetTarget(obj.ID, 1000, 0)
 
 	after, _ := tickGet(w, obj.ID, time.Second)
-	if after.X != 200 || after.Y != 0 {
-		t.Fatalf("after 1 tick: want (200,0), got (%d,%d)", after.X, after.Y)
+	if after.X != step || after.Y != 0 {
+		t.Fatalf("after 1 tick: want (%d,0), got (%d,%d)", step, after.X, after.Y)
 	}
 
-	// Five 1s ticks total cover the 1000-unit distance; the object then halts
+	// Plenty of 1s ticks to cover the 1000-unit distance; the object then halts
 	// exactly on the target (no overshoot) and stays put on further ticks.
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 20; i++ {
 		w.Tick(time.Second)
 	}
 	arrived, _ := w.Get(obj.ID)
@@ -84,11 +89,12 @@ func TestMoveTowardAndArrive(t *testing.T) {
 func TestStopHalts(t *testing.T) {
 	w := New()
 	obj := w.SpawnFor()
+	step := int64(math.Round(w.objects[obj.ID].attrs.maxSpeed))
 	w.SetTarget(obj.ID, 0, 10000)
 
 	moved, _ := tickGet(w, obj.ID, time.Second)
-	if moved.Y != 200 {
-		t.Fatalf("want Y=200 after one tick, got %d", moved.Y)
+	if moved.Y != step {
+		t.Fatalf("want Y=%d after one tick, got %d", step, moved.Y)
 	}
 	w.Stop(obj.ID)
 	halted, _ := tickGet(w, obj.ID, time.Second)
@@ -97,16 +103,16 @@ func TestStopHalts(t *testing.T) {
 	}
 }
 
-// TestLoadAndPerceived verifies DB-loaded objects keep their ids/positions,
-// Perceived excludes the observer and gates by distance (perceptionRange), and
-// nextID advances past loaded ids.
-func TestLoadAndPerceived(t *testing.T) {
+// TestLoadAndObserve verifies DB-loaded objects keep their ids/positions, Observe
+// excludes the observer and gates by distance, and dev spawns stay out of the
+// database id range.
+func TestLoadAndObserve(t *testing.T) {
 	w := New()
 	w.Load([]Seed{
 		{ID: 10, X: 100, Y: 0},
 		{ID: 20, X: 0, Y: 200},
 		{ID: 30, X: -50, Y: -50},
-		{ID: 40, X: 100000, Y: 0}, // far beyond perceptionRange from the others
+		{ID: 40, X: 100000, Y: 0}, // far out of range of the others
 	})
 	if w.Count() != 4 {
 		t.Fatalf("after load: want 4 objects, got %d", w.Count())
@@ -117,58 +123,40 @@ func TestLoadAndPerceived(t *testing.T) {
 		t.Fatalf("Get(20) = %+v, ok=%v; want (0,200)", got, ok)
 	}
 
-	// Perceived(20): the two nearby objects (10, 30) — excluding self (20) and the
+	// Object 20 sees the two nearby objects (10, 30) — excluding self (20) and the
 	// out-of-range one (40).
-	ns := w.Perceived(20)
+	ns := w.Observe(20, nil, 0, 0).Contacts
 	if len(ns) != 2 {
-		t.Fatalf("Perceived(20): want 2 (nearby, minus self and far), got %d: %+v", len(ns), ns)
+		t.Fatalf("Observe(20): want 2 (nearby, minus self and far), got %d: %+v", len(ns), ns)
 	}
 	for _, n := range ns {
 		if n.ID == 20 {
-			t.Fatalf("Perceived(20) included self")
+			t.Fatalf("Observe(20) included self")
 		}
 		if n.ID == 40 {
-			t.Fatalf("Perceived(20) included the out-of-range object 40")
+			t.Fatalf("Observe(20) included the out-of-range object 40")
 		}
 	}
 
-	// A missing observer perceives nothing.
-	if got := w.Perceived(999); got != nil {
-		t.Fatalf("Perceived(missing): want nil, got %+v", got)
+	// A missing observer sees nothing.
+	if got := w.Observe(999, nil, 0, 0); got.Alive || got.Contacts != nil {
+		t.Fatalf("Observe(missing): want nothing, got %+v", got)
 	}
 
-	// A later spawn must not collide with the highest loaded id.
-	if sp := w.SpawnFor(); sp.ID <= 40 {
-		t.Fatalf("SpawnFor after load: want id > 40, got %d", sp.ID)
+	// A later spawn must not land in the database id range.
+	if sp := w.SpawnFor(); sp.ID <= ephemeralIDBase {
+		t.Fatalf("SpawnFor after load: want id > %d, got %d", ephemeralIDBase, sp.ID)
 	}
 }
 
-// TestPerceivedSensorGate verifies the sensor-vs-jammer gate: an in-range object
-// running a jammer stronger than the observer's sensors is not perceived, while
-// an unjammed (or weakly jammed) in-range object is.
-func TestPerceivedSensorGate(t *testing.T) {
-	sensor := Module{Mass: 80, Params: catalog.ModuleParams{Scanner: 100}}
-	weakJam := Module{Mass: 120, Params: catalog.ModuleParams{Jammer: 50}}
-	strongJam := Module{Mass: 120, Params: catalog.ModuleParams{Jammer: 200}}
-
+// TestDevSpawnDoesNotAliasDatabaseID covers seeding while the server runs: the
+// world booted empty, a bot has spawned, and an account now resolves to database
+// object 1. That id must not resolve to the bot's ship.
+func TestDevSpawnDoesNotAliasDatabaseID(t *testing.T) {
 	w := New()
-	w.Load([]Seed{
-		{ID: 1, X: 0, Y: 0, Modules: []Module{sensor}},       // observer, scanner 100
-		{ID: 2, X: 100, Y: 0},                                // unjammed → visible
-		{ID: 3, X: 100, Y: 100, Modules: []Module{weakJam}},  // jammer 50 ≤ 100 → visible
-		{ID: 4, X: -100, Y: 0, Modules: []Module{strongJam}}, // jammer 200 > 100 → hidden
-	})
-
-	ns := w.Perceived(1)
-	got := map[uint64]bool{}
-	for _, n := range ns {
-		got[n.ID] = true
-	}
-	if !got[2] || !got[3] {
-		t.Fatalf("Perceived(1): want to see 2 (unjammed) and 3 (weak jammer), got %v", got)
-	}
-	if got[4] {
-		t.Fatalf("Perceived(1): saw 4, which out-jams our sensors (200 > 100)")
+	bot := w.SpawnFor()
+	if st, ok := w.Get(1); ok {
+		t.Fatalf("unloaded database id 1 resolved to %+v (bot id %d)", st, bot.ID)
 	}
 }
 
@@ -218,5 +206,29 @@ func TestConcurrentAccess(t *testing.T) {
 
 	if w.Count() != 0 {
 		t.Fatalf("want 0 objects after concurrent spawn/despawn, got %d", w.Count())
+	}
+}
+
+// TestSpawnAtSpawnPoint: dev/bot ships appear at the starting sector's centre, far
+// from the galactic origin, and still move precisely there.
+func TestSpawnAtSpawnPoint(t *testing.T) {
+	w := New()
+	if st := w.SpawnFor(); st.X != 0 || st.Y != 0 {
+		t.Fatalf("without a sector: want the origin, got (%d,%d)", st.X, st.Y)
+	}
+
+	const cx, cy = int64(-4_109_000_000), int64(-1_086_000_000)
+	w.SetSpawnPoint(cx, cy)
+	st := w.SpawnFor()
+	if st.X != cx || st.Y != cy {
+		t.Fatalf("want spawn at (%d,%d), got (%d,%d)", cx, cy, st.X, st.Y)
+	}
+
+	w.SetTarget(st.ID, cx+100, cy-50)
+	for i := 0; i < 50; i++ {
+		w.Tick(100 * time.Millisecond)
+	}
+	if got, _ := w.Get(st.ID); got.X != cx+100 || got.Y != cy-50 {
+		t.Fatalf("move far from the origin: want (%d,%d), got (%d,%d)", cx+100, cy-50, got.X, got.Y)
 	}
 }

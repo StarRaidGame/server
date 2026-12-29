@@ -6,58 +6,96 @@ import (
 	"github.com/xuedi/starraid-server/internal/game"
 )
 
-// TestPerceptionDelta pins the enter/update/leave diff the live loop streams as an
-// object's perceived set changes over successive ticks.
-func TestPerceptionDelta(t *testing.T) {
-	seen := map[uint64]game.ObjectState{}
+// TestContactsUpdate pins the enter/update/leave diff the live loop streams as the
+// set of contacts changes.
+func TestContactsUpdate(t *testing.T) {
+	c := newContacts(99)
 
-	// First sight: every perceived object is an enter.
-	enter, update, leave := perceptionDelta([]game.ObjectState{
-		{ID: 1, X: 0, Y: 0, TypeKey: "hauler"},
-		{ID: 2, X: 5, Y: 5, TypeKey: "asteroid"},
-	}, seen)
-	if len(enter) != 2 || len(update) != 0 || len(leave) != 0 {
-		t.Fatalf("first sight: want 2 enter/0 update/0 leave, got %d/%d/%d", len(enter), len(update), len(leave))
+	// First sight: every contact enters, under numbers of its own.
+	hauler := game.Contact{ID: 1, Level: game.SensorIdentified, TypeKey: "hauler"}
+	asteroid := game.Contact{ID: 2, Level: game.SensorIdentified, X: 5, Y: 5, TypeKey: "asteroid"}
+	enter, changed, leave := c.update([]game.Contact{hauler, asteroid})
+	if len(enter) != 2 || len(changed) != 0 || len(leave) != 0 {
+		t.Fatalf("first sight: want 2 enter/0 update/0 leave, got %d/%d/%d", len(enter), len(changed), len(leave))
 	}
-	if len(seen) != 2 {
-		t.Fatalf("seen should track 2 objects, got %d", len(seen))
+	first, second := c.number(1), c.number(2)
+	if first == 0 || second == 0 || first == second || first == c.ownNumber || second == c.ownNumber {
+		t.Fatalf("contact numbers must be distinct, got %d, %d and own %d", first, second, c.ownNumber)
 	}
-
-	// Same set, same positions: no events.
-	enter, update, leave = perceptionDelta([]game.ObjectState{
-		{ID: 1, X: 0, Y: 0, TypeKey: "hauler"},
-		{ID: 2, X: 5, Y: 5, TypeKey: "asteroid"},
-	}, seen)
-	if len(enter) != 0 || len(update) != 0 || len(leave) != 0 {
-		t.Fatalf("unchanged: want no events, got %d/%d/%d", len(enter), len(update), len(leave))
+	if id, ok := c.object(first); !ok || id != 1 {
+		t.Fatalf("number %d: want object 1, got %d %v", first, id, ok)
 	}
 
-	// One moves, the other drops out of the perceived set.
-	enter, update, leave = perceptionDelta([]game.ObjectState{
-		{ID: 1, X: 10, Y: 0, TypeKey: "hauler"}, // moved
-	}, seen)
-	if len(enter) != 0 {
-		t.Fatalf("want no enter, got %+v", enter)
-	}
-	if len(update) != 1 || update[0].ID != 1 || update[0].X != 10 {
-		t.Fatalf("want update for id 1 at X=10, got %+v", update)
-	}
-	if len(leave) != 1 || leave[0] != 2 {
-		t.Fatalf("want leave for id 2, got %+v", leave)
-	}
-	if _, ok := seen[2]; ok {
-		t.Fatalf("seen should have dropped id 2")
+	// Nothing visible changed: no messages.
+	if enter, changed, leave = c.update([]game.Contact{asteroid, hauler}); len(enter)+len(changed)+len(leave) != 0 {
+		t.Fatalf("unchanged: want no events, got %d/%d/%d", len(enter), len(changed), len(leave))
 	}
 
-	// A new object appears alongside the (now unchanged) tracked one.
-	enter, update, leave = perceptionDelta([]game.ObjectState{
-		{ID: 1, X: 10, Y: 0, TypeKey: "hauler"},
-		{ID: 3, X: 1, Y: 1, TypeKey: "station"},
-	}, seen)
-	if len(enter) != 1 || enter[0].ID != 3 {
-		t.Fatalf("want enter for id 3, got %+v", enter)
+	// One is hit without moving, the other is lost.
+	hauler.Hull = game.BandDamaged
+	enter, changed, leave = c.update([]game.Contact{hauler})
+	if len(enter) != 0 || len(changed) != 1 || changed[0].number != first || changed[0].sent.Hull != game.BandDamaged {
+		t.Fatalf("want an update for %d, got enter %+v update %+v", first, enter, changed)
 	}
-	if len(update) != 0 || len(leave) != 0 {
-		t.Fatalf("want no update/leave, got %d/%d", len(update), len(leave))
+	if len(leave) != 1 || leave[0] != second {
+		t.Fatalf("want leave for %d, got %v", second, leave)
+	}
+	if _, ok := c.object(second); ok || c.number(2) != 0 {
+		t.Fatalf("a lost contact must not be reachable any more")
+	}
+
+	// It comes back as somebody new.
+	if enter, _, _ = c.update([]game.Contact{hauler, asteroid}); len(enter) != 1 || enter[0].number == second {
+		t.Fatalf("want a new number for a contact that came back, got %+v (was %d)", enter, second)
+	}
+
+	if leave = c.forget(); len(leave) != 2 || len(c.levels()) != 0 {
+		t.Fatalf("forget: want both to leave, got %v", leave)
+	}
+}
+
+// TestOrderHidesObjectIDs: the order of messages must not follow the object ids, or it
+// would tell a bot (whose ids start at 2^48) from a player.
+func TestOrderHidesObjectIDs(t *testing.T) {
+	const n = 40
+	var seen []game.Contact
+	var events []game.Event
+	for i := range uint64(n) {
+		seen = append(seen, game.Contact{ID: i + 1, Level: game.SensorContact})
+		events = append(events, game.Event{Kind: game.EventDamaged, TargetID: i + 1, SourceID: 0})
+	}
+	c := newContacts(99)
+	inOrder := func(ids []uint64) bool {
+		for i := range ids[1:] {
+			if ids[i+1] < ids[i] {
+				return false
+			}
+		}
+		return true
+	}
+	ids := func(list []contact) (out []uint64) {
+		for _, k := range list {
+			out = append(out, k.sent.ID)
+		}
+		return out
+	}
+	enter, _, _ := c.update(seen)
+	if inOrder(ids(enter)) {
+		t.Errorf("enters are in the order of object ids")
+	}
+	for i := range seen {
+		seen[i].X++
+	}
+	_, changed, _ := c.update(seen)
+	if inOrder(ids(changed)) {
+		t.Errorf("updates are in the order of object ids")
+	}
+	var hit []uint64
+	for _, m := range c.report(events) {
+		id, _ := c.object(m.(interface{ GetObjectId() uint64 }).GetObjectId())
+		hit = append(hit, id)
+	}
+	if len(hit) != n || inOrder(hit) {
+		t.Errorf("events are in the order of object ids")
 	}
 }

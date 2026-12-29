@@ -93,23 +93,39 @@ func (p *Pool) UpdateAccountLastLogin(ctx context.Context, accountID int64) erro
 type SectorObject struct {
 	ID       uint64
 	X, Y     int64
+	Name     string // objects.name ("" when NULL) — titles the info/scan panel
 	TypeKey  string // object_class.key — carried on the beacon for client sprites
 	BaseMass int64  // object_class.base_mass
-	Modules  []SectorModule
-	Cargo    []SectorCargo
+	// Slots and CargoVolume are the class's slot capacity and hold volume.
+	Slots       []catalog.Slot
+	CargoVolume int64
+	Health      *int64 // persisted hull; NULL until combat write-back stamps it
+	Shield      *int64 // persisted shield; NULL → server stamps full from derived caps
+	Modules     []SectorModule
+	Cargo       []SectorCargo
 }
 
-// SectorModule is one installed module on a loaded object: its mass plus the
-// behaviour parameters the server's derivation reads.
+// SectorModule is one installed module on a loaded object: what it is, the slot it
+// sits in, its mass and the behaviour parameters the server's derivation reads.
 type SectorModule struct {
-	Mass   int64
-	Params catalog.ModuleParams
+	Key       string // module_types.key
+	Name      string
+	SizeClass string
+	SlotKind  string // object_modules.slot_kind — where it is fitted
+	SlotIndex int
+	Mass      int64
+	Params    catalog.ModuleParams
 }
 
-// SectorCargo is one cargo stack on a loaded object: per-unit mass × quantity.
+// SectorCargo is one cargo stack on a loaded object: item key and name, per-unit
+// mass and volume, quantity. The item key lets the server find ammunition to
+// consume in combat.
 type SectorCargo struct {
-	UnitMass int64
-	Quantity int64
+	Item       string
+	Name       string
+	UnitMass   int64
+	UnitVolume int64
+	Quantity   int64
 }
 
 // FirstSectorID returns the id of the lowest-numbered sector (the starting area
@@ -133,7 +149,8 @@ func (p *Pool) FirstSectorID(ctx context.Context) (id int64, ok bool, err error)
 // object's modules and cargo don't multiply each other.
 func (p *Pool) LoadSectorObjects(ctx context.Context, sectorID int64) ([]SectorObject, error) {
 	rows, err := p.Query(ctx,
-		`SELECT o.id, o.x, o.y, oc.key, oc.base_mass
+		`SELECT o.id, o.x, o.y, COALESCE(o.name, ''), oc.key, oc.base_mass,
+		        oc.slots, oc.base_cargo_volume, o.health, o.shield
 		   FROM objects o JOIN object_class oc ON o.object_class_id = oc.id
 		  WHERE o.sector_id = $1 ORDER BY o.id`, sectorID)
 	if err != nil {
@@ -146,8 +163,14 @@ func (p *Pool) LoadSectorObjects(ctx context.Context, sectorID int64) ([]SectorO
 	for rows.Next() {
 		var o SectorObject
 		var id int64
-		if err := rows.Scan(&id, &o.X, &o.Y, &o.TypeKey, &o.BaseMass); err != nil {
+		var slots []byte
+		// health/shield are nullable INT — scanned into **int64 so NULL → nil.
+		if err := rows.Scan(&id, &o.X, &o.Y, &o.Name, &o.TypeKey, &o.BaseMass,
+			&slots, &o.CargoVolume, &o.Health, &o.Shield); err != nil {
 			return nil, fmt.Errorf("db: scan object: %w", err)
+		}
+		if err := json.Unmarshal(slots, &o.Slots); err != nil {
+			return nil, fmt.Errorf("db: class slots for object %d: %w", id, err)
 		}
 		o.ID = uint64(id)
 		out = append(out, o)
@@ -167,15 +190,15 @@ func (p *Pool) LoadSectorObjects(ctx context.Context, sectorID int64) ([]SectorO
 	return out, nil
 }
 
-// loadSectorModules attaches each object's installed modules (mass + behaviour
-// params) to the matching SectorObject.
+// loadSectorModules attaches each object's installed modules to the matching
+// SectorObject, in the order they were fitted (players see weapons in this order).
 func (p *Pool) loadSectorModules(ctx context.Context, sectorID int64, byID map[uint64]*SectorObject) error {
 	rows, err := p.Query(ctx,
-		`SELECT om.object_id, mt.mass, mt.params
+		`SELECT om.object_id, mt.key, mt.name, mt.size_class, om.slot_kind, om.slot_index, mt.mass, mt.params
 		   FROM object_modules om
 		   JOIN module_types mt ON om.module_type_id = mt.id
 		   JOIN objects o ON om.object_id = o.id
-		  WHERE o.sector_id = $1`, sectorID)
+		  WHERE o.sector_id = $1 ORDER BY om.id`, sectorID)
 	if err != nil {
 		return fmt.Errorf("db: load sector modules: %w", err)
 	}
@@ -184,7 +207,7 @@ func (p *Pool) loadSectorModules(ctx context.Context, sectorID int64, byID map[u
 		var objID int64
 		var m SectorModule
 		var params []byte
-		if err := rows.Scan(&objID, &m.Mass, &params); err != nil {
+		if err := rows.Scan(&objID, &m.Key, &m.Name, &m.SizeClass, &m.SlotKind, &m.SlotIndex, &m.Mass, &params); err != nil {
 			return fmt.Errorf("db: scan module: %w", err)
 		}
 		if err := json.Unmarshal(params, &m.Params); err != nil {
@@ -197,15 +220,43 @@ func (p *Pool) loadSectorModules(ctx context.Context, sectorID int64, byID map[u
 	return rows.Err()
 }
 
-// loadSectorCargo attaches each object's cargo stacks (per-unit mass × quantity)
-// to the matching SectorObject.
+// UpdateObjectState writes an object's server-authoritative live state back to
+// its row (position + combat state). Satisfies game.StateWriter; called off the
+// tick loop by the world's writer goroutine. Only the clearly server-owned fields
+// are written — the server-vs-admin field-authority reconciliation is a TBD
+// (docs/database.md "Consistency concern").
+func (p *Pool) UpdateObjectState(ctx context.Context, id uint64, x, y, health, shield int64) error {
+	_, err := p.Exec(ctx,
+		`UPDATE objects SET x = $2, y = $3, health = $4, shield = $5, updated_at = now() WHERE id = $1`,
+		int64(id), x, y, health, shield)
+	if err != nil {
+		return fmt.Errorf("db: update object state %d: %w", id, err)
+	}
+	return nil
+}
+
+// DeleteObject removes a destroyed object's row (cascading to its modules/cargo —
+// its cargo ceases to exist, items.md). DECISION (placeholder): a hard DELETE
+// keeps the active set clean; the alternative — status='destroyed' to retain
+// wreck history — is a small open decision (LoadSectorObjects would then filter
+// on status). Satisfies game.StateWriter.
+func (p *Pool) DeleteObject(ctx context.Context, id uint64) error {
+	_, err := p.Exec(ctx, `DELETE FROM objects WHERE id = $1`, int64(id))
+	if err != nil {
+		return fmt.Errorf("db: delete object %d: %w", id, err)
+	}
+	return nil
+}
+
+// loadSectorCargo attaches each object's cargo stacks to the matching SectorObject,
+// in a stable order (players see it).
 func (p *Pool) loadSectorCargo(ctx context.Context, sectorID int64, byID map[uint64]*SectorObject) error {
 	rows, err := p.Query(ctx,
-		`SELECT oi.object_id, it.mass, oi.quantity
+		`SELECT oi.object_id, it.key, it.name, it.mass, it.volume, oi.quantity
 		   FROM object_items oi
 		   JOIN item_types it ON oi.item_type_id = it.id
 		   JOIN objects o ON oi.object_id = o.id
-		  WHERE o.sector_id = $1`, sectorID)
+		  WHERE o.sector_id = $1 ORDER BY oi.id`, sectorID)
 	if err != nil {
 		return fmt.Errorf("db: load sector cargo: %w", err)
 	}
@@ -213,7 +264,7 @@ func (p *Pool) loadSectorCargo(ctx context.Context, sectorID int64, byID map[uin
 	for rows.Next() {
 		var objID int64
 		var c SectorCargo
-		if err := rows.Scan(&objID, &c.UnitMass, &c.Quantity); err != nil {
+		if err := rows.Scan(&objID, &c.Item, &c.Name, &c.UnitMass, &c.UnitVolume, &c.Quantity); err != nil {
 			return fmt.Errorf("db: scan cargo: %w", err)
 		}
 		if o := byID[uint64(objID)]; o != nil {

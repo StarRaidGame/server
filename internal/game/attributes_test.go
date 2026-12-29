@@ -102,23 +102,6 @@ func TestDerivesScannerAndJammer(t *testing.T) {
 	}
 }
 
-// TestCanPerceive pins the placeholder sensor-vs-jammer rule: an observer sees a
-// target unless the target's jammer strictly exceeds the observer's scanner.
-func TestCanPerceive(t *testing.T) {
-	scan := func(v float64) *Object { return fit(0, []Module{{Params: catalog.ModuleParams{Scanner: v}}}, nil) }
-	jam := func(v float64) *Object { return fit(0, []Module{{Params: catalog.ModuleParams{Jammer: v}}}, nil) }
-
-	if !scan(100).canPerceive(jam(100)) {
-		t.Fatalf("equal scanner/jammer (100 ≤ 100): want perceived")
-	}
-	if scan(100).canPerceive(jam(101)) {
-		t.Fatalf("jammer 101 > scanner 100: want hidden")
-	}
-	if !scan(0).canPerceive(jam(0)) {
-		t.Fatalf("nothing fitted (0 ≤ 0): want perceived (degrades to pure distance)")
-	}
-}
-
 func TestLadenShipIsSlower(t *testing.T) {
 	empty := fit(skiffBaseMass, skiffModules(), nil)
 	laden := fit(skiffBaseMass, skiffModules(), []Cargo{{UnitMass: 5, Quantity: 1000}}) // +5000 mass

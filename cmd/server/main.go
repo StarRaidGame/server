@@ -17,6 +17,7 @@ import (
 	"github.com/xuedi/starraid-server/internal/game"
 	"github.com/xuedi/starraid-server/internal/session"
 	"github.com/xuedi/starraid-server/internal/stats"
+	"github.com/xuedi/starraid-server/internal/wire"
 )
 
 func main() {
@@ -50,6 +51,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The geography is static, so map requests are answered from memory.
+	geography, err := pool.LoadGalaxy(ctx)
+	if err != nil {
+		slog.Error("load galaxy failed", "err", err)
+		os.Exit(1)
+	}
+	mapBytes := session.GalaxyMapSize(geography)
+	slog.Info("loaded galaxy", "sectors", len(geography.Sectors), "gates", len(geography.Gates),
+		"features", len(geography.Features), "map_bytes", mapBytes)
+	if mapBytes > wire.MaxFrameSize {
+		slog.Error("galaxy map does not fit one frame; map requests will go unanswered",
+			"map_bytes", mapBytes, "max_bytes", wire.MaxFrameSize)
+	}
+
 	world := game.New()
 	if sectorID, ok, err := pool.FirstSectorID(ctx); err != nil {
 		slog.Error("load starting sector failed", "err", err)
@@ -62,20 +77,19 @@ func main() {
 		}
 		seeds := make([]game.Seed, len(objs))
 		for i, o := range objs {
-			s := game.Seed{ID: o.ID, X: o.X, Y: o.Y, TypeKey: o.TypeKey, BaseMass: o.BaseMass}
-			for _, m := range o.Modules {
-				s.Modules = append(s.Modules, game.Module{Mass: m.Mass, Params: m.Params})
-			}
-			for _, c := range o.Cargo {
-				s.Cargo = append(s.Cargo, game.Cargo{UnitMass: c.UnitMass, Quantity: c.Quantity})
-			}
-			seeds[i] = s
+			seeds[i] = worldSeed(o)
 		}
 		world.Load(seeds)
+		if s, ok := geography.Sector(uint64(sectorID)); ok {
+			world.SetSpawnPoint(s.X, s.Y)
+		}
 		slog.Info("loaded starting sector", "sector_id", sectorID, "objects", len(seeds))
 	} else {
 		slog.Warn("no sector found; world starts empty (run the admin seed)")
 	}
+	// Persist server-authoritative live state (position/health/shield) back to
+	// PostgreSQL off the tick loop (see game.World.runWriter, docs/database.md).
+	world.SetWriter(pool)
 	go world.Run(ctx)
 
 	// Read-only telemetry surface: live session/object/tick counts polled by the
@@ -111,6 +125,7 @@ func main() {
 		MinClientVersion: config.MinClientVersion,
 		Auth:             authn,
 		World:            world,
+		Galaxy:           geography,
 		HandshakeTimeout: cfg.HandshakeTimeout,
 		Logger:           slog.Default(),
 		Metrics:          reg,
@@ -127,6 +142,21 @@ func main() {
 
 	<-ctx.Done()
 	slog.Info("starraid server shutting down")
+}
+
+// worldSeed converts an object as the database returns it into what the world loads.
+func worldSeed(o db.SectorObject) game.Seed {
+	s := game.Seed{
+		ID: o.ID, X: o.X, Y: o.Y, Name: o.Name, TypeKey: o.TypeKey, BaseMass: o.BaseMass,
+		Slots: o.Slots, CargoCapacity: o.CargoVolume, Health: o.Health, Shield: o.Shield,
+	}
+	for _, m := range o.Modules {
+		s.Modules = append(s.Modules, game.Module(m))
+	}
+	for _, c := range o.Cargo {
+		s.Cargo = append(s.Cargo, game.Cargo(c))
+	}
+	return s
 }
 
 // acceptLoop accepts game connections and drives each through the handshake

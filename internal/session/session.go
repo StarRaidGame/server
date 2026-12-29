@@ -16,7 +16,10 @@ import (
 	"os"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/xuedi/starraid-server/internal/auth"
+	"github.com/xuedi/starraid-server/internal/galaxy"
 	"github.com/xuedi/starraid-server/internal/game"
 	"github.com/xuedi/starraid-server/internal/wire"
 
@@ -33,7 +36,18 @@ type World interface {
 	SetTarget(id uint64, tx, ty int64)
 	Stop(id uint64)
 	Get(id uint64) (game.ObjectState, bool)
-	Perceived(id uint64) []game.ObjectState
+	// Observe returns what the object knows about its surroundings, and the events it
+	// notices after a cursor. EventSeq is the cursor to start with.
+	Observe(id uint64, held map[uint64]game.SensorLevel, tracked, cursor uint64) game.Observation
+	EventSeq() uint64
+	SetFire(id, targetID uint64)
+	// Info/scan: complete own attributes and hold (pushed as SelfInfo/CargoUpdate,
+	// answering only when they changed after the given revision) + a manual scan: its
+	// start, which the target may notice, and its outcome.
+	InfoSince(id, rev uint64) (game.ObjectInfo, uint64, bool)
+	CargoSince(id, rev uint64) (game.CargoHold, uint64, bool)
+	BeginScan(observerID, targetID uint64, now time.Time)
+	Scan(observerID, targetID uint64) game.ScanReport
 }
 
 // SessionMetrics observes authenticated live sessions for telemetry (the /stats
@@ -50,6 +64,7 @@ type Deps struct {
 	MinClientVersion uint32             // oldest client version still accepted
 	Auth             auth.Authenticator // credential check (dev stub or DB-backed)
 	World            World              // controlled-object spawn + navigation
+	Galaxy           galaxy.Map         // full geography, answers MapRequest; filtered before sending
 	HandshakeTimeout time.Duration      // read deadline covering hello+login
 	Logger           *slog.Logger       // per-connection structured logging
 	Metrics          SessionMetrics     // optional: live-session gauge for /stats (nil-safe)
@@ -63,10 +78,17 @@ const (
 	phaseLive   = "live"
 )
 
-// selfUpdateInterval is how often the live session samples the controlled
-// object's position and pushes a SelfUpdate when it has changed. Matches the
-// world tick rate (see game.World.Run).
-const selfUpdateInterval = 100 * time.Millisecond
+// stepInterval is how often the live session brings its client up to date. Matches
+// the world tick rate (see game.World.Run).
+const stepInterval = 100 * time.Millisecond
+
+// writeTimeout ends a session whose client does not read.
+const writeTimeout = 10 * time.Second
+
+// selfInfoMinInterval is the shortest time between two SelfInfo messages. A value
+// that changes on every tick is then sent at this pace, and the last one still
+// arrives.
+const selfInfoMinInterval = time.Second
 
 // Handle runs the handshake state machine on conn. It returns when the
 // handshake fails, the peer disconnects, or ctx is cancelled. It does not close
@@ -106,8 +128,8 @@ func Handle(ctx context.Context, conn net.Conn, deps Deps) {
 // none (dev/offline auth) — tells the client what it controls (SelfAssign) and
 // its initial state (SelfUpdate), pushes ObjectEnter beacons for the neighbours
 // it can perceive, then runs the live loop: navigation intent in (read loop) and
-// authoritative position out (SelfUpdate on change). A spawned object is
-// despawned on disconnect; a DB-loaded object persists (the DB owns it).
+// authoritative state out (see live.step). A spawned object is despawned on
+// disconnect; a DB-loaded object persists (the DB owns it).
 func liveSession(ctx context.Context, conn net.Conn, deps Deps, id auth.Identity, log *slog.Logger) {
 	if deps.Metrics != nil {
 		deps.Metrics.SessionStart()
@@ -126,117 +148,179 @@ func liveSession(ctx context.Context, conn net.Conn, deps Deps, id auth.Identity
 	log = log.With("phase", phaseLive, "account", id.AccountID, "object_id", objID)
 	log.Info("self assigned", "x", st.X, "y", st.Y, "spawned", spawned)
 
-	pos := &pb.Vec2{X: st.X, Y: st.Y}
-	if err := sendServer(conn, &pb.SelfAssign{ObjectId: objID, Position: pos, TypeKey: st.TypeKey}); err != nil {
-		log.Warn("write SelfAssign failed", "err", err)
-		return
-	}
-	if err := sendServer(conn, &pb.SelfUpdate{ObjectId: objID, Position: pos}); err != nil {
-		log.Warn("write SelfUpdate failed", "err", err)
+	conn = deadlineConn{conn}
+	l := newLive(conn, deps.World, st)
+	if err := l.begin(time.Now()); err != nil {
+		log.Warn("write failed", "err", err)
 		return
 	}
 
-	// Interest-managed neighbour beacons. seen tracks what this connection was
-	// last told about; the first sync populates it (ObjectEnter for everything in
-	// perception range), and the tick loop below keeps it reconciled.
-	seen := make(map[uint64]game.ObjectState)
-	if err := syncPerception(conn, deps.World, objID, seen); err != nil {
-		log.Warn("write neighbour beacon failed", "err", err)
-		return
-	}
+	// Map requests flow from the read goroutine to the live loop below, which is the
+	// only writer of conn. One pending request is enough: every reply is the whole map,
+	// so the answer to it also answers any that arrive meanwhile.
+	mapReqs := make(chan struct{}, 1)
 
-	// Read loop: apply the client's navigation intent until it disconnects.
+	// Read loop: apply the client's navigation/combat intent until it disconnects.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		readCommands(conn, deps, objID, log)
+		readCommands(conn, deps, l, mapReqs, log)
 	}()
 
-	// Live loop: each tick, push a SelfUpdate when the controlled object has moved,
-	// then reconcile the interest-managed neighbour set (enter/update/leave) as
-	// objects move in and out of perception range.
-	ticker := time.NewTicker(selfUpdateInterval)
+	ticker := time.NewTicker(stepInterval)
 	defer ticker.Stop()
-	lastX, lastY := st.X, st.Y
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-done:
 			return
-		case <-ticker.C:
-			cur, ok := deps.World.Get(objID)
-			if !ok {
+		case <-mapReqs:
+			err := sendServer(conn, pbGalaxyMap(deps.Galaxy))
+			if errors.Is(err, wire.ErrFrameTooLarge) {
+				// Nothing was written, so the stream is intact: the player loses the
+				// map, not the session. The map then has to be sent in parts.
+				log.Error("galaxy map does not fit one frame; request not answered", "err", err)
+			} else if err != nil {
+				log.Warn("write GalaxyMap failed", "err", err)
 				return
 			}
-			if cur.X != lastX || cur.Y != lastY {
-				lastX, lastY = cur.X, cur.Y
-				if err := sendServer(conn, &pb.SelfUpdate{ObjectId: objID, Position: &pb.Vec2{X: cur.X, Y: cur.Y}}); err != nil {
-					log.Warn("write SelfUpdate failed", "err", err)
-					return
-				}
+		case <-ticker.C:
+			alive, err := l.step(time.Now())
+			if err != nil {
+				log.Warn("write failed", "err", err)
+				return
 			}
-			if err := syncPerception(conn, deps.World, objID, seen); err != nil {
-				log.Warn("write neighbour beacon failed", "err", err)
+			if !alive {
 				return
 			}
 		}
 	}
 }
 
-// syncPerception reconciles what this connection was last told about (seen)
-// against the object's freshly perceived set, sending an ObjectEnter for each
-// newcomer, an ObjectUpdate for each mover, and an ObjectLeave for each object no
-// longer perceived. seen is mutated in place. Returns the first write error.
-func syncPerception(conn net.Conn, world World, objID uint64, seen map[uint64]game.ObjectState) error {
-	enter, update, leave := perceptionDelta(world.Perceived(objID), seen)
-	for _, n := range enter {
-		if err := sendServer(conn, &pb.ObjectEnter{ObjectId: n.ID, Position: &pb.Vec2{X: n.X, Y: n.Y}, TypeKey: n.TypeKey}); err != nil {
-			return err
+// deadlineConn gives every write writeTimeout to complete.
+type deadlineConn struct{ net.Conn }
+
+func (c deadlineConn) Write(b []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(b)
+}
+
+// ownInfo tracks what a connection was last told about its own object's attributes
+// and hold, so both are sent again only when they changed.
+type ownInfo struct {
+	infoRev  uint64
+	cargoRev uint64
+	sent     *pb.SelfInfo // last SelfInfo sent, without its cargo; nil before the first
+	sentAt   time.Time
+}
+
+// sync sends a SelfInfo and/or a CargoUpdate if there is something new. The first
+// call sends both. Only the goroutine that writes conn may call it.
+func (o *ownInfo) sync(conn net.Conn, world World, objID uint64, now time.Time) error {
+	if o.sent == nil || now.Sub(o.sentAt) >= selfInfoMinInterval {
+		if info, rev, ok := world.InfoSince(objID, o.infoRev); ok {
+			o.infoRev = rev
+			// Attributes can be re-derived to the same values. Cargo is left out of the
+			// comparison because CargoUpdate reports it.
+			attributes := pbInfo(info)
+			attributes.Cargo, attributes.CargoUsedVolume = nil, 0
+			if o.sent == nil || !proto.Equal(attributes, o.sent) {
+				if err := sendServer(conn, pbInfo(info)); err != nil {
+					return fmt.Errorf("SelfInfo: %w", err)
+				}
+				o.sent, o.sentAt = attributes, now
+			}
 		}
 	}
-	for _, n := range update {
-		if err := sendServer(conn, &pb.ObjectUpdate{ObjectId: n.ID, Position: &pb.Vec2{X: n.X, Y: n.Y}}); err != nil {
-			return err
+	if hold, rev, ok := world.CargoSince(objID, o.cargoRev); ok {
+		if err := sendServer(conn, pbCargoUpdate(hold)); err != nil {
+			return fmt.Errorf("CargoUpdate: %w", err)
 		}
-	}
-	for _, id := range leave {
-		if err := sendServer(conn, &pb.ObjectLeave{ObjectId: id}); err != nil {
-			return err
-		}
+		o.cargoRev = rev
 	}
 	return nil
 }
 
-// perceptionDelta diffs a freshly perceived set against seen (the last-sent
-// state), returning the objects to announce as entering, the moved ones to
-// update, and the ids that have left. It updates seen in place to match the new
-// set. Pure over its inputs (no I/O) so the diff logic is unit-testable.
-func perceptionDelta(perceived []game.ObjectState, seen map[uint64]game.ObjectState) (enter, update []game.ObjectState, leave []uint64) {
-	live := make(map[uint64]bool, len(perceived))
-	for _, n := range perceived {
-		live[n.ID] = true
-		switch prev, ok := seen[n.ID]; {
-		case !ok:
-			enter = append(enter, n)
-		case n.X != prev.X || n.Y != prev.Y:
-			update = append(update, n)
-		}
-		seen[n.ID] = n
+// pbInfo converts the game attribute readout to its wire SelfInfo shape (reused
+// for own info and — inside a ScanResult — a scanned contact). Withheld scan
+// fields arrive zero/empty and read as "unknown" on the client.
+func pbInfo(i game.ObjectInfo) *pb.SelfInfo {
+	out := &pb.SelfInfo{
+		Name: i.Name, TypeKey: i.TypeKey,
+		Mass: i.Mass, MaxSpeed: i.MaxSpeed,
+		PowerProduction: i.PowerProduction, PowerDraw: i.PowerDraw,
+		ShieldCapacity: i.ShieldCapacity, ShieldRecharge: i.ShieldRecharge,
+		Scanner: i.Scanner, Jammer: i.Jammer, SensorRange: i.SensorRange,
+		Cargo:           pbCargo(i.Cargo),
+		CargoUsedVolume: i.CargoUsedVolume, CargoCapacityVolume: i.CargoCapacityVolume,
 	}
-	for id := range seen {
-		if !live[id] {
-			leave = append(leave, id)
-			delete(seen, id)
-		}
+	for _, wep := range i.Weapons {
+		out.Weapons = append(out.Weapons, &pb.WeaponInfo{
+			Damage: wep.Damage, Range: wep.Range, Cooldown: wep.Cooldown, AmmoItem: wep.AmmoItem,
+			Name: wep.Name,
+		})
 	}
-	return enter, update, leave
+	for _, m := range i.Modules {
+		mod := &pb.ModuleInfo{
+			TypeKey: m.Key, Name: m.Name, SlotKind: m.SlotKind, SlotIndex: uint32(m.SlotIndex),
+			SizeClass: m.SizeClass, Mass: m.Mass, Running: m.Running,
+		}
+		for _, e := range m.Effects {
+			mod.Effects = append(mod.Effects, &pb.ModuleEffect{Key: e.Key, Value: e.Value})
+		}
+		out.Modules = append(out.Modules, mod)
+	}
+	for _, s := range i.Slots {
+		out.Slots = append(out.Slots, &pb.SlotInfo{Kind: s.Kind, SizeClass: s.SizeClass, Count: uint32(s.Count)})
+	}
+	return out
 }
 
-// readCommands decodes client navigation intent (Move/Stop) and applies it to
-// the controlled object, until a read error (typically disconnect) ends it. An
-// unexpected message is logged and ignored rather than tearing down the session.
-func readCommands(conn net.Conn, deps Deps, objID uint64, log *slog.Logger) {
+// pbCargo converts cargo stacks to their wire form.
+func pbCargo(cargo []game.CargoInfo) []*pb.CargoInfo {
+	var out []*pb.CargoInfo
+	for _, c := range cargo {
+		out = append(out, &pb.CargoInfo{
+			Item: c.Item, Quantity: c.Quantity, Name: c.Name, UnitMass: c.UnitMass, UnitVolume: c.UnitVolume,
+		})
+	}
+	return out
+}
+
+// pbCargoUpdate converts the content of the own hold to its wire form.
+func pbCargoUpdate(h game.CargoHold) *pb.CargoUpdate {
+	return &pb.CargoUpdate{Cargo: pbCargo(h.Cargo), UsedVolume: h.UsedVolume, CapacityVolume: h.CapacityVolume}
+}
+
+// pbScanResult converts a scan report to its wire form (level + gated info), for the
+// contact number that was scanned.
+func pbScanResult(number uint64, r game.ScanReport) *pb.ScanResult {
+	out := &pb.ScanResult{ObjectId: number, Level: pb.ScanLevel(r.Level), Info: pbInfo(r.Info)}
+	if r.Level >= game.ScanBasic {
+		out.Stats = pbStats(r.Stats)
+	}
+	return out
+}
+
+// pbStats converts the game combat snapshot to its wire form.
+func pbStats(s game.CombatStats) *pb.CombatStats {
+	return &pb.CombatStats{
+		Health: s.Health, MaxHealth: s.MaxHealth,
+		Shield: s.Shield, MaxShield: s.MaxShield,
+		Power: s.Power, MaxPower: s.MaxPower,
+		Faction: s.Faction,
+	}
+}
+
+// readCommands decodes client navigation/combat/scan intent and applies it to the
+// controlled object, until a read error (typically disconnect) ends it. Navigation
+// and fire go straight to the world; scan and map requests are left for the live loop
+// (the sole conn writer), which sends the reply. An unexpected message is logged and
+// ignored rather than tearing down the session.
+func readCommands(conn net.Conn, deps Deps, l *live, mapReqs chan<- struct{}, log *slog.Logger) {
 	for {
 		msg, err := wire.ReadClientMessage(conn)
 		if err != nil {
@@ -248,10 +332,23 @@ func readCommands(conn net.Conn, deps Deps, objID uint64, log *slog.Logger) {
 		switch m := msg.Msg.(type) {
 		case *pb.ClientMessage_Move:
 			if t := m.Move.GetTarget(); t != nil {
-				deps.World.SetTarget(objID, t.GetX(), t.GetY())
+				deps.World.SetTarget(l.objID, t.GetX(), t.GetY())
 			}
 		case *pb.ClientMessage_Stop:
-			deps.World.Stop(objID)
+			deps.World.Stop(l.objID)
+		case *pb.ClientMessage_Fire:
+			// Engage the target (slot advisory — the single-turret loop fires all
+			// ready weapons). target_id 0 ceases fire. Server decides hit/damage/death.
+			l.fire(m.Fire.GetTargetId())
+		case *pb.ClientMessage_Scan:
+			l.requestScan(m.Scan.GetTargetId())
+		case *pb.ClientMessage_MapRequest:
+			// Never block the reader: if a request is already pending, its reply
+			// serves this one too.
+			select {
+			case mapReqs <- struct{}{}:
+			default:
+			}
 		default:
 			log.Warn("unexpected message in live session", "got", msgKind(msg))
 		}
@@ -347,6 +444,22 @@ func sendServer(conn net.Conn, payload any) error {
 		msg.Msg = &pb.ServerMessage_ObjectUpdate{ObjectUpdate: p}
 	case *pb.ObjectLeave:
 		msg.Msg = &pb.ServerMessage_ObjectLeave{ObjectLeave: p}
+	case *pb.ObjectDamaged:
+		msg.Msg = &pb.ServerMessage_ObjectDamaged{ObjectDamaged: p}
+	case *pb.ObjectDestroyed:
+		msg.Msg = &pb.ServerMessage_ObjectDestroyed{ObjectDestroyed: p}
+	case *pb.SelfInfo:
+		msg.Msg = &pb.ServerMessage_SelfInfo{SelfInfo: p}
+	case *pb.CargoUpdate:
+		msg.Msg = &pb.ServerMessage_CargoUpdate{CargoUpdate: p}
+	case *pb.ScanResult:
+		msg.Msg = &pb.ServerMessage_ScanResult{ScanResult: p}
+	case *pb.ScanStarted:
+		msg.Msg = &pb.ServerMessage_ScanStarted{ScanStarted: p}
+	case *pb.ScanWarning:
+		msg.Msg = &pb.ServerMessage_ScanWarning{ScanWarning: p}
+	case *pb.GalaxyMap:
+		msg.Msg = &pb.ServerMessage_GalaxyMap{GalaxyMap: p}
 	default:
 		return fmt.Errorf("session: unknown server payload %T", payload)
 	}
@@ -364,6 +477,12 @@ func msgKind(m *pb.ClientMessage) string {
 		return "Move"
 	case *pb.ClientMessage_Stop:
 		return "Stop"
+	case *pb.ClientMessage_Fire:
+		return "FireWeapon"
+	case *pb.ClientMessage_Scan:
+		return "Scan"
+	case *pb.ClientMessage_MapRequest:
+		return "MapRequest"
 	case nil:
 		return "empty"
 	default:

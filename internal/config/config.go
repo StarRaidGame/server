@@ -11,8 +11,8 @@ import (
 // are told to update (see docs/protocol.md "Session lifecycle"). Bump these as
 // the schema evolves; they are compile-time constants, not env-tunable.
 const (
-	ProtocolVersion  uint32 = 1
-	MinClientVersion uint32 = 1
+	ProtocolVersion  uint32 = 2
+	MinClientVersion uint32 = 2
 )
 
 // Config is the server's runtime configuration.

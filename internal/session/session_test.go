@@ -18,6 +18,9 @@ import (
 	pb "github.com/xuedi/starraid-protocol/gen/go/starraid/v1"
 )
 
+// stepSlack covers that messages leave in steps and arrive a little later.
+const stepSlack = 150 * time.Millisecond
+
 // quietLogger discards log output so test runs stay clean.
 func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -103,6 +106,34 @@ func sendStop(t *testing.T, conn net.Conn) {
 	}
 }
 
+func sendFire(t *testing.T, conn net.Conn, targetID uint64) {
+	t.Helper()
+	msg := &pb.ClientMessage{Msg: &pb.ClientMessage_Fire{Fire: &pb.FireWeapon{TargetId: targetID}}}
+	if err := wire.WriteClientMessage(conn, msg); err != nil {
+		t.Fatalf("send FireWeapon: %v", err)
+	}
+}
+
+func sendScan(t *testing.T, conn net.Conn, targetID uint64) {
+	t.Helper()
+	msg := &pb.ClientMessage{Msg: &pb.ClientMessage_Scan{Scan: &pb.Scan{TargetId: targetID}}}
+	if err := wire.WriteClientMessage(conn, msg); err != nil {
+		t.Fatalf("send Scan: %v", err)
+	}
+}
+
+// readEnter reads until the next ObjectEnter: how a client learns contact numbers.
+func readEnter(t *testing.T, conn net.Conn) *pb.ObjectEnter {
+	t.Helper()
+	for range 100 {
+		if oe := readServer(t, conn).GetObjectEnter(); oe != nil {
+			return oe
+		}
+	}
+	t.Fatalf("no ObjectEnter received")
+	return nil
+}
+
 func readServer(t *testing.T, conn net.Conn) *pb.ServerMessage {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -135,6 +166,15 @@ func TestHappyPath(t *testing.T) {
 	if su == nil || su.ObjectId != sa.ObjectId {
 		t.Fatalf("want SelfUpdate for object %d, got %+v", sa.ObjectId, su)
 	}
+	// The complete own-attribute readout follows (SelfInfo). The dev spawn is an
+	// armed skiff, so it carries a class, a positive mass/speed, and a weapon.
+	si := readServer(t, conn).GetSelfInfo()
+	if si == nil || si.TypeKey != "skiff" || si.Mass <= 0 || si.MaxSpeed <= 0 || len(si.Weapons) == 0 {
+		t.Fatalf("want SelfInfo{skiff, mass>0, speed>0, weapons}, got %+v", si)
+	}
+	if cu := readServer(t, conn).GetCargoUpdate(); cu == nil || len(cu.Cargo) == 0 {
+		t.Fatalf("want CargoUpdate with the ammunition, got %+v", cu)
+	}
 }
 
 // TestNeighbourBeacons verifies that after SelfAssign/SelfUpdate the server
@@ -164,23 +204,25 @@ func TestNeighbourBeacons(t *testing.T) {
 	if readServer(t, conn).GetSelfUpdate() == nil {
 		t.Fatalf("want SelfUpdate")
 	}
+	if readServer(t, conn).GetSelfInfo() == nil {
+		t.Fatalf("want SelfInfo")
+	}
+	if readServer(t, conn).GetCargoUpdate() == nil {
+		t.Fatalf("want CargoUpdate")
+	}
 
 	// One ObjectEnter per pre-loaded neighbour (order not guaranteed); each
 	// beacon carries the object's class key for client sprite selection.
-	wantKey := map[uint64]string{1: "hauler", 2: "asteroid"}
-	seen := map[uint64]bool{}
+	seen := map[string]uint64{}
 	for i := 0; i < 2; i++ {
 		oe := readServer(t, conn).GetObjectEnter()
 		if oe == nil {
 			t.Fatalf("want ObjectEnter (#%d)", i+1)
 		}
-		if oe.TypeKey != wantKey[oe.ObjectId] {
-			t.Fatalf("ObjectEnter %d: want type_key %q, got %q", oe.ObjectId, wantKey[oe.ObjectId], oe.TypeKey)
-		}
-		seen[oe.ObjectId] = true
+		seen[oe.TypeKey] = oe.ObjectId
 	}
-	if !seen[1] || !seen[2] {
-		t.Fatalf("want ObjectEnter for ids 1 and 2, got %v", seen)
+	if seen["hauler"] == 0 || seen["asteroid"] == 0 || seen["hauler"] == seen["asteroid"] {
+		t.Fatalf("want ObjectEnter for a hauler and an asteroid, got %v", seen)
 	}
 }
 
@@ -232,6 +274,12 @@ func TestMovement(t *testing.T) {
 	}
 	if su := readServer(t, conn).GetSelfUpdate(); su == nil || su.Position.GetX() != 0 {
 		t.Fatalf("want initial SelfUpdate at origin, got %+v", su)
+	}
+	if readServer(t, conn).GetSelfInfo() == nil {
+		t.Fatalf("want SelfInfo after the initial SelfUpdate")
+	}
+	if readServer(t, conn).GetCargoUpdate() == nil {
+		t.Fatalf("want CargoUpdate after SelfInfo")
 	}
 
 	// Move far along +x so it keeps moving; updates should advance X, hold Y=0.
@@ -288,6 +336,134 @@ func waitForCount(t *testing.T, w *game.World, want int) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("world object count = %d, want %d", w.Count(), want)
+}
+
+// TestFireWeaponDamagesAndDestroys drives the full combat wire: a client sends
+// FireWeapon at a soft neighbour and reads the resulting ObjectDamaged then
+// ObjectDestroyed off the wire — proving the fire handler sets intent, the tick
+// resolves it, and the combat outbox drains to the connection.
+func TestFireWeaponDamagesAndDestroys(t *testing.T) {
+	w := game.New()
+	w.SetRNG(func() float64 { return 0 }) // deterministic: every shot hits
+	// A soft, weaponless target near the origin: base mass 0 → ~100 hull, 0 shield,
+	// so the dev skiff's turret destroys it in a couple of shots.
+	w.Load([]game.Seed{{ID: 1, X: 100, Y: 0, TypeKey: "asteroid"}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+
+	deps := defaultDeps()
+	deps.World = w
+	addr, stop := serve(t, deps)
+	defer stop()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	authenticate(t, conn)
+
+	sa := readServer(t, conn).GetSelfAssign()
+	if sa == nil {
+		t.Fatalf("want SelfAssign")
+	}
+	if sa.Stats == nil || sa.Stats.MaxHealth <= 0 {
+		t.Fatalf("SelfAssign should carry combat stats, got %+v", sa.Stats)
+	}
+
+	target := readEnter(t, conn).ObjectId
+	sendFire(t, conn, target)
+
+	// Scan the stream for the combat events (interleaved with Self/Object beacons).
+	sawDamaged := false
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		m := readServer(t, conn)
+		if od := m.GetObjectDamaged(); od != nil && od.ObjectId == target {
+			sawDamaged = true
+			if od.SourceId != sa.ObjectId {
+				t.Fatalf("ObjectDamaged source: want killer %d, got %d", sa.ObjectId, od.SourceId)
+			}
+		}
+		if od := m.GetObjectDestroyed(); od != nil && od.ObjectId == target {
+			if !sawDamaged {
+				t.Fatalf("ObjectDestroyed arrived before any ObjectDamaged")
+			}
+			if od.SourceId != sa.ObjectId {
+				t.Fatalf("ObjectDestroyed source: want killer %d, got %d", sa.ObjectId, od.SourceId)
+			}
+			return // success
+		}
+	}
+	t.Fatalf("target not destroyed within deadline (sawDamaged=%v)", sawDamaged)
+}
+
+// TestScanReturnsGatedResult drives the scan wire: a client sends Scan at a nearby
+// named neighbour and reads the ScanStarted and, after the scan time, the ScanResult —
+// proving the read goroutine forwards the intent, the world gates the readout, and the
+// reply is serialized through the sole conn writer.
+func TestScanReturnsGatedResult(t *testing.T) {
+	w := game.New()
+	// A named neighbour near the origin — within scan range of the dev spawn (which
+	// carries a sensor), un-jammed, so the scan is FULL.
+	w.Load([]game.Seed{{ID: 1, X: 100, Y: 0, Name: "Marauder", TypeKey: "corvette"}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+
+	deps := defaultDeps()
+	deps.World = w
+	addr, stop := serve(t, deps)
+	defer stop()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	authenticate(t, conn)
+	if readServer(t, conn).GetSelfAssign() == nil {
+		t.Fatalf("want SelfAssign")
+	}
+
+	target := readEnter(t, conn).ObjectId
+	sendScan(t, conn, target)
+	started := time.Time{}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		m := readServer(t, conn)
+		if ss := m.GetScanStarted(); ss != nil {
+			if ss.ObjectId != target || ss.DurationMs != uint32(game.ScanDuration.Milliseconds()) {
+				t.Fatalf("ScanStarted: got %v", ss)
+			}
+			started = time.Now()
+		}
+		sr := m.GetScanResult()
+		if sr == nil {
+			continue // Self/Object beacons interleave with the reply
+		}
+		if sr.ObjectId != target {
+			t.Fatalf("ScanResult object: want %d, got %d", target, sr.ObjectId)
+		}
+		if started.IsZero() || time.Since(started) < game.ScanDuration-stepSlack {
+			t.Fatalf("ScanResult came before the scan time was over")
+		}
+		if sr.Stats.GetMaxHealth() <= 0 {
+			t.Fatalf("a full scan should carry the exact condition")
+		}
+		if sr.Level != pb.ScanLevel_SCAN_LEVEL_FULL {
+			t.Fatalf("near un-jammed contact should scan FULL, got %v", sr.Level)
+		}
+		if sr.Info.GetName() != "Marauder" {
+			t.Fatalf("a full scan should reveal the name, got %q", sr.Info.GetName())
+		}
+		return
+	}
+	t.Fatalf("no ScanResult within deadline")
 }
 
 func TestVersionTooOld(t *testing.T) {
