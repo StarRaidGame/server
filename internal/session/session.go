@@ -48,6 +48,9 @@ type World interface {
 	CargoSince(id, rev uint64) (game.CargoHold, uint64, bool)
 	BeginScan(observerID, targetID uint64, now time.Time)
 	Scan(observerID, targetID uint64) game.ScanReport
+	// Fitting: a complete new one or its preview, and the switch of a single module.
+	ApplyFitting(id uint64, modules []game.WantedModule, stored []game.StoredModule, preview bool) (game.FittingOutcome, bool)
+	SwitchModule(id uint64, slotKind string, slotIndex uint32, on bool) (game.FittingOutcome, bool)
 }
 
 // SessionMetrics observes authenticated live sessions for telemetry (the /stats
@@ -150,6 +153,7 @@ func liveSession(ctx context.Context, conn net.Conn, deps Deps, id auth.Identity
 
 	conn = deadlineConn{conn}
 	l := newLive(conn, deps.World, st)
+	defer close(l.quit) // the reader may be waiting to hand over an order
 	if err := l.begin(time.Now()); err != nil {
 		log.Warn("write failed", "err", err)
 		return
@@ -254,27 +258,33 @@ func pbInfo(i game.ObjectInfo) *pb.SelfInfo {
 		PowerProduction: i.PowerProduction, PowerDraw: i.PowerDraw,
 		ShieldCapacity: i.ShieldCapacity, ShieldRecharge: i.ShieldRecharge,
 		Scanner: i.Scanner, Jammer: i.Jammer, SensorRange: i.SensorRange,
+		Armour: i.Armour, EnergyCapacity: i.EnergyCapacity,
 		Cargo:           pbCargo(i.Cargo),
 		CargoUsedVolume: i.CargoUsedVolume, CargoCapacityVolume: i.CargoCapacityVolume,
 	}
 	for _, wep := range i.Weapons {
 		out.Weapons = append(out.Weapons, &pb.WeaponInfo{
 			Damage: wep.Damage, Range: wep.Range, Cooldown: wep.Cooldown, AmmoItem: wep.AmmoItem,
-			Name: wep.Name,
+			Name: wep.Name, WeaponClass: wep.Class, EnergyPerShot: wep.EnergyPerShot,
 		})
 	}
 	for _, m := range i.Modules {
 		mod := &pb.ModuleInfo{
 			TypeKey: m.Key, Name: m.Name, SlotKind: m.SlotKind, SlotIndex: uint32(m.SlotIndex),
 			SizeClass: m.SizeClass, Mass: m.Mass, Running: m.Running,
-		}
-		for _, e := range m.Effects {
-			mod.Effects = append(mod.Effects, &pb.ModuleEffect{Key: e.Key, Value: e.Value})
+			Tier: pb.ModuleTier(m.Tier), Enabled: m.Enabled, Effects: pbEffects(m.Effects),
 		}
 		out.Modules = append(out.Modules, mod)
 	}
 	for _, s := range i.Slots {
 		out.Slots = append(out.Slots, &pb.SlotInfo{Kind: s.Kind, SizeClass: s.SizeClass, Count: uint32(s.Count)})
+	}
+	return out
+}
+
+func pbEffects(effects []game.ModuleEffect) (out []*pb.ModuleEffect) {
+	for _, e := range effects {
+		out = append(out, &pb.ModuleEffect{Key: e.Key, Value: e.Value})
 	}
 	return out
 }
@@ -285,6 +295,7 @@ func pbCargo(cargo []game.CargoInfo) []*pb.CargoInfo {
 	for _, c := range cargo {
 		out = append(out, &pb.CargoInfo{
 			Item: c.Item, Quantity: c.Quantity, Name: c.Name, UnitMass: c.UnitMass, UnitVolume: c.UnitVolume,
+			Category: c.Category, Tier: pb.ModuleTier(c.Tier),
 		})
 	}
 	return out
@@ -310,6 +321,7 @@ func pbStats(s game.CombatStats) *pb.CombatStats {
 	return &pb.CombatStats{
 		Health: s.Health, MaxHealth: s.MaxHealth,
 		Shield: s.Shield, MaxShield: s.MaxShield,
+		Armour: s.Armour, MaxArmour: s.MaxArmour,
 		Power: s.Power, MaxPower: s.MaxPower,
 		Faction: s.Faction,
 	}
@@ -317,8 +329,8 @@ func pbStats(s game.CombatStats) *pb.CombatStats {
 
 // readCommands decodes client navigation/combat/scan intent and applies it to the
 // controlled object, until a read error (typically disconnect) ends it. Navigation
-// and fire go straight to the world; scan and map requests are left for the live loop
-// (the sole conn writer), which sends the reply. An unexpected message is logged and
+// and fire go straight to the world; everything with a reply is left for the live loop
+// (the sole conn writer). An unexpected message is logged and
 // ignored rather than tearing down the session.
 func readCommands(conn net.Conn, deps Deps, l *live, mapReqs chan<- struct{}, log *slog.Logger) {
 	for {
@@ -349,6 +361,16 @@ func readCommands(conn net.Conn, deps Deps, l *live, mapReqs chan<- struct{}, lo
 			case mapReqs <- struct{}{}:
 			default:
 			}
+		case *pb.ClientMessage_ModuleCatalogRequest:
+			l.requestCatalog()
+		case *pb.ClientMessage_ApplyFitting:
+			if m.ApplyFitting.GetPreview() {
+				l.requestPreview(m.ApplyFitting)
+			} else {
+				l.order(m.ApplyFitting)
+			}
+		case *pb.ClientMessage_SwitchModule:
+			l.order(m.SwitchModule)
 		default:
 			log.Warn("unexpected message in live session", "got", msgKind(msg))
 		}
@@ -458,6 +480,12 @@ func sendServer(conn net.Conn, payload any) error {
 		msg.Msg = &pb.ServerMessage_ScanStarted{ScanStarted: p}
 	case *pb.ScanWarning:
 		msg.Msg = &pb.ServerMessage_ScanWarning{ScanWarning: p}
+	case *pb.ModuleCatalog:
+		msg.Msg = &pb.ServerMessage_ModuleCatalog{ModuleCatalog: p}
+	case *pb.FittingResult:
+		msg.Msg = &pb.ServerMessage_FittingResult{FittingResult: p}
+	case *pb.FittingAccess:
+		msg.Msg = &pb.ServerMessage_FittingAccess{FittingAccess: p}
 	case *pb.GalaxyMap:
 		msg.Msg = &pb.ServerMessage_GalaxyMap{GalaxyMap: p}
 	default:
@@ -483,6 +511,12 @@ func msgKind(m *pb.ClientMessage) string {
 		return "Scan"
 	case *pb.ClientMessage_MapRequest:
 		return "MapRequest"
+	case *pb.ClientMessage_ModuleCatalogRequest:
+		return "ModuleCatalogRequest"
+	case *pb.ClientMessage_ApplyFitting:
+		return "ApplyFitting"
+	case *pb.ClientMessage_SwitchModule:
+		return "SwitchModule"
 	case nil:
 		return "empty"
 	default:

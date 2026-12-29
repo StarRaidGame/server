@@ -214,10 +214,12 @@ func (o *Object) stillSees(target *Object, held SensorLevel) SensorLevel {
 	return keptLevel(held, dist, detection, structure)
 }
 
-// scans is what a manual scan of target by o reveals.
+// scans is what a manual scan of target by o reveals. A long-range scanner extends only
+// this. Passive sight and what others notice of the scan do not change with it, and only
+// something that is a contact can be scanned at all.
 func (o *Object) scans(target *Object) ScanLevel {
 	dist, detection, _ := o.detects(target)
-	return scanLevel(dist, detection)
+	return scanLevel(dist, detection*o.attrs.scanReach)
 }
 
 // Contact is what an observer knows about another object: everything here may be sent
@@ -266,8 +268,9 @@ type Observation struct {
 	Self     ObjectState
 	Alive    bool      // false: the own object is gone, only Events is filled
 	Contacts []Contact // in no meaningful order
-	Events   []Event   // since the cursor passed in
-	Cursor   uint64    // to pass next time
+	Access   FittingAccess
+	Events   []Event // since the cursor passed in
+	Cursor   uint64  // to pass next time
 }
 
 // Observe returns what the object with the given id currently knows about its
@@ -285,6 +288,7 @@ func (w *World) Observe(id uint64, held map[uint64]SensorLevel, tracked, cursor 
 		return obs
 	}
 	obs.Self, obs.Alive = self.snapshot(), true
+	obs.Access = w.fittingAccess(self)
 	for oid, obj := range w.objects {
 		if oid == id {
 			continue

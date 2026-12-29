@@ -44,12 +44,16 @@ func Sync(ctx context.Context, db execer) error {
 			return fmt.Errorf("catalog: marshal params for %q: %w", m.Key, err)
 		}
 		if _, err := db.Exec(ctx,
-			`INSERT INTO module_types (key, name, slot_kind, size_class, mass, params)
-			 VALUES ($1, $2, $3, $4, $5, $6)
+			`INSERT INTO module_types (key, name, slot_kind, size_class, mass, params,
+			                           tier, volume, module_group, family, description)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			 ON CONFLICT (key) DO UPDATE SET
 			   name = EXCLUDED.name, slot_kind = EXCLUDED.slot_kind, size_class = EXCLUDED.size_class,
-			   mass = EXCLUDED.mass, params = EXCLUDED.params`,
+			   mass = EXCLUDED.mass, params = EXCLUDED.params, tier = EXCLUDED.tier,
+			   volume = EXCLUDED.volume, module_group = EXCLUDED.module_group,
+			   family = EXCLUDED.family, description = EXCLUDED.description`,
 			m.Key, m.Name, m.SlotKind, m.SizeClass, m.Mass, params,
+			m.Tier.String(), m.Volume, m.Group, m.Family, m.Description,
 		); err != nil {
 			return fmt.Errorf("catalog: sync module %q: %w", m.Key, err)
 		}

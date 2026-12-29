@@ -4,12 +4,14 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+
+	"github.com/xuedi/starraid-server/internal/catalog"
 )
 
 // Combat resolution (server-authoritative). Clients and bots send only intent —
 // SetFire/CeaseFire; Tick decides who hits, how much damage lands, and who dies.
 // Every undecided number/formula is a PLACEHOLDER behind a single named helper
-// (resolveHit, applyDamage, deriveMaxHealth) so locking a design TBD is a
+// (hitChance, applyDamage, damageShare, deriveMaxHealth) so locking a design TBD is a
 // one-function change (see the plan's "Parked TBDs"). Called under World.mu.
 
 // EventKind distinguishes the discrete occurrences streamed to clients (see Event).
@@ -134,19 +136,29 @@ func (w *World) logEvent(kind EventKind, target, source *Object) {
 	}
 }
 
-// coolWeapons advances each weapon's cooldown toward ready over dt, sizing the
-// per-weapon slice to the current fitting. Runs every tick for every object.
+// coolWeapons advances the cooldowns toward ready over dt. Those of weapons that are
+// switched off go on, too. Runs every tick for every object.
 func (o *Object) coolWeapons(dt float64) {
-	if len(o.cooldowns) != len(o.attrs.weapons) {
-		o.cooldowns = make([]float64, len(o.attrs.weapons))
-	}
-	for i := range o.cooldowns {
-		if o.cooldowns[i] > 0 {
-			if o.cooldowns[i] -= dt; o.cooldowns[i] < 0 {
-				o.cooldowns[i] = 0
-			}
+	for slot, left := range o.cooldowns {
+		if left -= dt; left > 0 {
+			o.cooldowns[slot] = left
+		} else {
+			delete(o.cooldowns, slot)
 		}
 	}
+}
+
+// startCooldown makes the weapon in a slot wait the given time before its next shot.
+func (o *Object) startCooldown(slot slotRef, seconds float64) {
+	if o.cooldowns == nil {
+		o.cooldowns = map[slotRef]float64{}
+	}
+	o.cooldowns[slot] = seconds
+}
+
+// fillEnergy charges the energy store with the spare power of dt.
+func (o *Object) fillEnergy(dt float64) {
+	o.energy = min(o.energy+o.attrs.spare()*dt, o.attrs.energyCapacity)
 }
 
 // resolveCombat runs one round of weapon fire for every firing object, then
@@ -183,23 +195,26 @@ func (w *World) resolveCombat() {
 		if attacker.sees(target) < SensorSilhouette {
 			continue // a rough position cannot be aimed at
 		}
-		for i := range attacker.attrs.weapons {
-			wep := attacker.attrs.weapons[i]
-			if attacker.cooldowns[i] > 0 {
+		for _, wep := range attacker.attrs.weapons {
+			if attacker.cooldowns[wep.slot] > 0 {
 				continue // still cooling down
 			}
 			if distSq(attacker, target) > wep.weaponRange*wep.weaponRange {
 				continue // out of this weapon's reach
 			}
-			if !attacker.consumeAmmo(wep) {
-				continue // no ammo — a no-op shot (the weapon stays ready)
+			if !attacker.consumeShot(wep) {
+				continue // no ammo or energy — a no-op shot (the weapon stays ready)
 			}
-			attacker.cooldowns[i] = wep.cooldown
-			if !resolveHit(attacker, target, w.rng) {
-				continue // missed — ammo spent, no damage, no event
+			attacker.startCooldown(wep.slot, wep.cooldown)
+			attacker.lastFight, attacker.fought = w.clock, true
+			if !resolveHit(wep, target, w.rng) {
+				// Missed: ammo spent, no damage, no event. The target must not notice it by
+				// other means either, so this is no fight for it (see combatWait).
+				continue
 			}
-			applyDamage(target, wep.damage)
-			target.dirty = true // health/shield changed — flag for write-back
+			applyDamage(target, wep.class, wep.damage)
+			target.dirty = true // health/shield/armour changed — flag for write-back
+			target.lastFight, target.fought = w.clock, true
 			w.logEvent(EventDamaged, target, attacker)
 			if target.health <= 0 {
 				destroyed[target] = attacker
@@ -226,72 +241,106 @@ func (w *World) resolveCombat() {
 	}
 }
 
-// consumeAmmo removes one shot's ammo from cargo, returning false (a no-op shot)
-// when the weapon needs ammo the object lacks. A weapon with no AmmoItem always
-// "has ammo" (e.g. a future energy weapon). The ship gets lighter by the shot, so mass
-// and speed always match the hold and a scan adds up. Hull strength stays as loaded:
-// firing must not weaken the ship.
-func (o *Object) consumeAmmo(wep weaponSpec) bool {
-	if wep.ammoItem == "" || wep.ammoPerShot <= 0 {
-		return true
+// consumeShot takes what one shot costs, ammunition from the hold and energy from the
+// store, returning false (a no-op shot) and taking nothing when either is short. The ship
+// gets lighter by the shot, so mass and speed always match the hold and a scan adds up.
+func (o *Object) consumeShot(wep weaponSpec) bool {
+	if o.energy < wep.energyPerShot {
+		return false
 	}
-	for i := range o.cargo {
-		if o.cargo[i].Item == wep.ammoItem && o.cargo[i].Quantity >= wep.ammoPerShot {
-			o.cargo[i].Quantity -= wep.ammoPerShot
-			o.cargoRev++
-			o.attrs.totalMass -= o.cargo[i].UnitMass * wep.ammoPerShot
-			if o.attrs.thrusterActive {
-				o.attrs.maxSpeed = speedFor(o.attrs.thrust, o.attrs.totalMass)
-			}
-			return true
+	if wep.ammoItem != "" && wep.ammoPerShot > 0 {
+		stack := o.findAmmo(wep)
+		if stack == nil {
+			return false
 		}
+		stack.Quantity -= wep.ammoPerShot
+		o.cargoChanged()
+		o.attrs.totalMass -= stack.UnitMass * wep.ammoPerShot
+		o.attrs.maxSpeed = speedFor(o.attrs.thrust, o.attrs.totalMass)
 	}
-	return false
+	o.energy -= wep.energyPerShot
+	return true
 }
 
-// shotMass is the mass of the ammunition used since the attributes were last derived.
-func (o *Object) shotMass() int64 { return o.attrs.loadedMass - o.attrs.totalMass }
+// findAmmo returns a stack with enough ammunition for a shot, or nil.
+func (o *Object) findAmmo(wep weaponSpec) *Cargo {
+	for i := range o.cargo {
+		if o.cargo[i].Item == wep.ammoItem && o.cargo[i].Quantity >= wep.ammoPerShot {
+			return &o.cargo[i]
+		}
+	}
+	return nil
+}
 
-// applyDamage runs the PLACEHOLDER damage pipeline: the shield absorbs first (a
-// depletable buffer, power.md), the overflow cuts hull. No armour layer and no
-// weapon-triangle / defence-class modifier yet — both parked TBDs
-// (domain-model.md/world.md). Keep the whole pipeline here so locking the model
-// is a one-function change.
-func applyDamage(target *Object, dmg float64) {
+// layers is how much of a weapon's damage counts against each layer of a target.
+type layers struct{ shield, armour, hull float64 }
+
+// damageShare is the weapon triangle (docs/modules.md). PLACEHOLDER numbers.
+var damageShare = map[string]layers{
+	catalog.Cannon:  {shield: 0.75, armour: 1.5, hull: 1},
+	catalog.Laser:   {shield: 1.5, armour: 0.6, hull: 1},
+	catalog.Missile: {shield: 1, armour: 1, hull: 1.25},
+}
+
+// applyDamage takes a hit through shield, armour and hull. What breaks a layer goes on to
+// the next one with the part of the damage that was not needed, and counts there by the
+// next layer's own share. Hull can go below zero (destroyed).
+func applyDamage(target *Object, class string, dmg float64) {
 	if dmg <= 0 {
 		return
 	}
-	if target.shield > 0 {
-		if target.shield >= dmg {
-			target.shield -= dmg
-			return
+	share, ok := damageShare[class]
+	if !ok {
+		share = layers{1, 1, 1}
+	}
+	absorb := func(layer, share float64) (left float64) {
+		if hit := dmg * share; hit <= layer {
+			dmg = 0
+			return layer - hit
 		}
-		dmg -= target.shield
-		target.shield = 0
+		dmg -= layer / share
+		return 0
 	}
-	target.health -= dmg
+	target.shield = absorb(target.shield, share.shield)
+	// Of armour that is partly switched off only the running plates take the hit, and
+	// what the others had left is gone (see armourNow).
+	if dmg > 0 && target.armourNow() > 0 {
+		target.armour = absorb(target.armourNow(), share.armour)
+	}
+	target.health -= dmg * share.hull
 }
 
-// resolveHit is the PLACEHOLDER hit roll (author decision — do not treat as
-// final): a shot lands when rng() falls under the hit chance. rng returns [0,1)
-// and is injected so tests are deterministic.
-func resolveHit(attacker, target *Object, rng func() float64) bool {
-	return rng() < hitChance(attacker, target)
+// resolveHit is the hit roll: a shot lands when rng() falls under the hit chance. rng
+// returns [0,1) and is injected so tests are deterministic.
+func resolveHit(wep weaponSpec, target *Object, rng func() float64) bool {
+	return rng() < hitChance(wep, target)
 }
 
-// hitChance is the PLACEHOLDER hit-chance formula. Interim: a base chance nudged
-// up against a more massive (bigger, easier-to-hit) target — the size-vs-hit-
-// chance idea from objects.md, using target mass as the size proxy (a small ship
-// is harder to hit). The real formula (weapon size class vs target size class,
-// tracking, signature) is a parked TBD; kept behind this one helper.
-func hitChance(attacker, target *Object) float64 {
-	_ = attacker // attacker weapon-size term is parked (needs WeaponClass, TBD)
+// missileSizeChance is how often a missile hits a ship of a size class that stands
+// still. missileDodgeSpeed is the speed that halves it. PLACEHOLDER numbers.
+var missileSizeChance = map[string]float64{"S": 0.62, "N": 0.66, "B": 0.95, "H": 0.98, "M": 1}
+
+const missileDodgeSpeed = 260.0
+
+// hitChance is the PLACEHOLDER hit-chance formula.
+//
+// Cannons and lasers have a base chance that rises with the target's mass (the
+// size-vs-hit-chance idea from objects.md). Missiles depend on size class and speed: they
+// hit large, slow ships well and small, fast ones badly. The speed is what the ship is
+// capable of, not what it does at the moment: movement is by click, and a pilot should
+// not have to click all the time to dodge.
+func hitChance(wep weaponSpec, target *Object) float64 {
+	if wep.class == catalog.Missile {
+		size, _ := target.class()
+		chance, ok := missileSizeChance[size]
+		if !ok {
+			chance = missileSizeChance["N"]
+		}
+		dodge := target.attrs.maxSpeed / missileDodgeSpeed
+		return chance / (1 + dodge*dodge)
+	}
 	const base, ceiling, massScale = 0.6, 0.95, 20000.0
-	c := base + (ceiling-base)*(1-math.Exp(-float64(target.attrs.totalMass)/massScale))
-	if c > ceiling {
-		c = ceiling
-	}
-	return c
+	return base + (ceiling-base)*(1-math.Exp(-float64(target.attrs.totalMass)/massScale))
 }
 
 // distSq is the squared distance between two objects (compared against squared

@@ -184,7 +184,7 @@ func TestScanLock(t *testing.T) {
 // TestRechargeWithinBandIsSilent: a shield that recharges is no visible change until
 // it reaches the next band.
 func TestRechargeWithinBandIsSilent(t *testing.T) {
-	shield := int64(310) // of 500: GOOD from 300, FULL from 475, which takes 8.25 s
+	shield := int64(435) // of 500: GOOD from 300, FULL from 475, which takes 10 s
 	target := testShip(t, 2, "corvette", 1000, 0, "gen_hydrogen_basic", "shield_basic")
 	target.Shield = &shield
 	s, _ := newStage(t, observer(t), target)
@@ -208,7 +208,7 @@ func TestOwnDestructionIsReported(t *testing.T) {
 	health := int64(10)
 	own := observer(t)
 	own.Health = &health
-	s, _ := newStage(t, own, testShip(t, 2, "corvette", 1000, 0, "turret_basic"))
+	s, _ := newStage(t, own, testShip(t, 2, "corvette", 1000, 0, "gen_hydrogen_basic", "turret_basic"))
 	s.world.SetFire(2, 1)
 	s.world.Tick(100 * time.Millisecond)
 	alive, err := s.live.step(s.now)

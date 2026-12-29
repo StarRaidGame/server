@@ -347,16 +347,17 @@ func TestScanWarnings(t *testing.T) {
 // cost hull strength.
 func TestShotsLightenTheShip(t *testing.T) {
 	w := New()
+	w.SetSpawnLoadout(0)
 	st := w.SpawnFor()
 	w.objects[2] = dummy(2, 100, 0)
 	o := w.objects[st.ID]
-	hull := o.maxHealth()
+	hull, mass := o.maxHealth(), o.attrs.totalMass
 	w.SetFire(st.ID, 2)
 	for range 30 {
 		w.Tick(100 * time.Millisecond)
 	}
-	if o.shotMass() != 6 {
-		t.Fatalf("want 3 shots of mass 2, got %d", o.shotMass())
+	if got := mass - o.attrs.totalMass; got != 6 {
+		t.Fatalf("want 3 shots of mass 2, got %d", got)
 	}
 	info := o.info()
 	if sum := massOf(o.baseMass, info); float64(sum) != info.Mass {

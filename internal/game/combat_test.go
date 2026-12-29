@@ -1,20 +1,29 @@
 package game
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/xuedi/starraid-server/internal/catalog"
 )
 
-// turretModule returns a game Module for the catalog turret_basic.
+// unpowered is a catalog module that needs no power, so that a test ship does not need a
+// generator for what the test is not about.
+func unpowered(t *testing.T, key string) Module {
+	t.Helper()
+	m, ok := catalog.ModuleByKey(key)
+	if !ok {
+		t.Fatalf("catalog missing %s", key)
+	}
+	m.Params.PowerDraw = 0
+	return Module{Mass: m.Mass, Params: m.Params}
+}
+
+// turretModule returns an unpowered cannon.
 func turretModule(t *testing.T) Module {
 	t.Helper()
-	m, ok := catalog.ModuleByKey("turret_basic")
-	if !ok {
-		t.Fatalf("catalog missing turret_basic")
-	}
-	return Module{Mass: m.Mass, Params: m.Params}
+	return unpowered(t, "turret_basic")
 }
 
 // armed builds a combat object at (x,y): base mass 1000 + one turret + ammo.
@@ -36,39 +45,126 @@ func dummy(id uint64, x, y float64) *Object {
 	return o
 }
 
-// TestApplyDamagePipeline pins the placeholder shield→hull order: the shield
-// absorbs first, the overflow cuts hull, and hull can go negative (destroyed).
-func TestApplyDamagePipeline(t *testing.T) {
-	o := &Object{health: 100, shield: 30}
-	applyDamage(o, 20) // fully absorbed by the shield
-	if o.shield != 10 || o.health != 100 {
-		t.Fatalf("partial-shield hit: want shield 10 hull 100, got %v/%v", o.shield, o.health)
-	}
-	applyDamage(o, 25) // shield 10 absorbs, 15 overflow cuts hull
-	if o.shield != 0 || o.health != 85 {
-		t.Fatalf("shield-overflow hit: want shield 0 hull 85, got %v/%v", o.shield, o.health)
-	}
-	applyDamage(o, 200) // lethal
-	if o.health > 0 {
-		t.Fatalf("lethal hit: want hull <= 0, got %v", o.health)
+// plated is a target with all three layers.
+func plated(shield, armour, hull float64) *Object {
+	return &Object{shield: shield, armour: armour, health: hull, attrs: attrs{armour: armour, shieldCapacity: shield}}
+}
+
+// TestApplyDamageLayers: a hit goes through shield, armour and hull, and what is left over
+// from one layer counts in the next by that layer's own share.
+func TestApplyDamageLayers(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		class                        string
+		damage                       float64
+		shield, armour, hull         float64
+		leftShield, leftArm, leftHul float64
+	}{
+		{"cannon in the shield", catalog.Cannon, 40, 100, 100, 100, 70, 100, 100},
+		{"laser in the shield", catalog.Laser, 40, 100, 100, 100, 40, 100, 100},
+		{"missile in the shield", catalog.Missile, 40, 100, 100, 100, 60, 100, 100},
+		{"cannon in the armour", catalog.Cannon, 40, 0, 100, 100, 0, 40, 100},
+		{"laser in the armour", catalog.Laser, 40, 0, 100, 100, 0, 76, 100},
+		{"missile in the hull", catalog.Missile, 40, 0, 0, 100, 0, 0, 50},
+		// 30 shield take 40 of 100 damage, 60 armour 40 more, and 20 reach the hull.
+		{"cannon through all", catalog.Cannon, 100, 30, 60, 100, 0, 0, 80},
+		// 30 shield take 20 of 100, 30 armour 50, and 30 reach the hull.
+		{"laser through all", catalog.Laser, 100, 30, 30, 100, 0, 0, 70},
+		// 30 shield take 30 of 100, 30 armour 30, and 40 * 1.25 reach the hull.
+		{"missile through all", catalog.Missile, 100, 30, 30, 100, 0, 0, 50},
+		{"exactly the shield", catalog.Laser, 20, 30, 30, 100, 0, 30, 100},
+		{"no class", "", 100, 30, 30, 100, 0, 0, 60},
+		{"lethal", catalog.Cannon, 500, 0, 0, 100, 0, 0, -400},
+		{"nothing", catalog.Cannon, 0, 10, 10, 10, 10, 10, 10},
+	} {
+		o := plated(tc.shield, tc.armour, tc.hull)
+		applyDamage(o, tc.class, tc.damage)
+		if d := math.Abs(o.shield-tc.leftShield) + math.Abs(o.armour-tc.leftArm) + math.Abs(o.health-tc.leftHul); d > 1e-9 {
+			t.Errorf("%s: want %v/%v/%v, got %v/%v/%v", tc.name, tc.leftShield, tc.leftArm, tc.leftHul, o.shield, o.armour, o.health)
+		}
 	}
 }
 
-// TestResolveHitInjectedRNG verifies the hit roll is driven entirely by the
-// injected RNG (deterministic tests) and bounded by the placeholder ceiling.
-func TestResolveHitInjectedRNG(t *testing.T) {
-	a, tgt := dummy(1, 0, 0), dummy(2, 100, 0)
-	if !resolveHit(a, tgt, func() float64 { return 0.0 }) {
-		t.Fatalf("rng 0.0 should always hit")
+// TestHitChance pins what the chance depends on, and that the roll is the injected one.
+func TestHitChance(t *testing.T) {
+	cannon, missile := weaponSpec{class: catalog.Cannon}, weaponSpec{class: catalog.Missile}
+	if !resolveHit(cannon, dummy(2, 0, 0), func() float64 { return 0 }) || resolveHit(cannon, dummy(2, 0, 0), func() float64 { return 0.999 }) {
+		t.Errorf("the roll does not decide")
 	}
-	if resolveHit(a, tgt, func() float64 { return 0.999 }) {
-		t.Fatalf("rng 0.999 should miss (above the hit-chance ceiling)")
+	light, heavy := fit(1000, nil, nil), fit(200000, nil, nil)
+	if hitChance(cannon, light) >= hitChance(cannon, heavy) || hitChance(cannon, light) != hitChance(weaponSpec{class: catalog.Laser}, light) {
+		t.Errorf("cannon: light %v, heavy %v", hitChance(cannon, light), hitChance(cannon, heavy))
 	}
-	// Bigger (more massive) target is easier to hit — the size-vs-hit-chance idea.
-	small, big := dummy(3, 0, 0), fit(200000, nil, nil)
-	if !(hitChance(a, small) < hitChance(a, big)) {
-		t.Fatalf("bigger target should be easier to hit: small=%v big=%v",
-			hitChance(a, small), hitChance(a, big))
+	target := func(class string, thrusters ...string) *Object {
+		return warship(class, append(thrusters, "gen_hydrogen_basic"))
+	}
+	previous := 0.0
+	for _, o := range []*Object{
+		target("skiff", "sprint_thruster_common_n"), target("skiff", "thruster_ion"), target("skiff"),
+		target("corvette"), target("hauler"), target("cruiser"), target("station"),
+	} {
+		c := hitChance(missile, o)
+		if c <= previous || c > 1 {
+			t.Errorf("missile at %s with speed %.0f: chance %v after %v", o.typeKey, o.attrs.maxSpeed, c, previous)
+		}
+		previous = c
+	}
+}
+
+// TestLaserUsesEnergy: a laser fires while the store lasts, then only as often as spare
+// power fills it, and the store never goes above its capacity or below zero.
+func TestLaserUsesEnergy(t *testing.T) {
+	w := New()
+	w.rng = func() float64 { return 0.999 } // miss, so the target lives
+	laser := warship("skiff", []string{"gen_hydrogen_basic", "thruster_ion", "laser_common_n", "sensor_basic"})
+	laser.ID = 1
+	w.objects[1], w.objects[2] = laser, dummy(2, 100, 0)
+	perShot := laser.attrs.weapons[0].energyPerShot
+	if laser.energy != builtinEnergy || laser.attrs.spare() != 35 {
+		t.Fatalf("starts with %v energy and %v spare power", laser.energy, laser.attrs.spare())
+	}
+	w.SetFire(1, 2)
+	shots := 0
+	for range 600 { // a minute
+		before := laser.energy
+		w.Tick(100 * time.Millisecond)
+		if laser.energy < before {
+			shots++
+		}
+		if laser.energy < 0 || laser.energy > builtinEnergy {
+			t.Fatalf("energy %v", laser.energy)
+		}
+	}
+	if want := int((builtinEnergy + 60*35) / perShot); shots < want-1 || shots > want+1 {
+		t.Errorf("%d shots in a minute, want %d", shots, want)
+	}
+	w.CeaseFire(1)
+	w.Tick(time.Minute)
+	if laser.energy != builtinEnergy {
+		t.Errorf("not refilled: %v", laser.energy)
+	}
+	if o := warship("skiff", []string{"gen_hydrogen_basic", "battery_common_n"}); o.energy != builtinEnergy+3000 {
+		t.Errorf("battery: store of %v", o.energy)
+	}
+	// Without spare power nothing fills it.
+	laser.attrs.powerDraw = laser.attrs.powerProduction
+	laser.energy = 0
+	if w.Tick(time.Minute); laser.energy != 0 {
+		t.Errorf("filled without spare power: %v", laser.energy)
+	}
+}
+
+// TestShotCostsNothingIfItFails: a weapon that needs both ammunition and energy takes
+// neither if one is short.
+func TestShotCostsNothingIfItFails(t *testing.T) {
+	wep := weaponSpec{ammoItem: "ammunition", ammoPerShot: 1, energyPerShot: 10}
+	o := &Object{energy: 5, cargo: []Cargo{{Item: "ammunition", Quantity: 3}}}
+	if o.consumeShot(wep) || o.cargo[0].Quantity != 3 {
+		t.Errorf("no energy: %+v", o.cargo)
+	}
+	o.energy, o.cargo[0].Quantity = 50, 0
+	if o.consumeShot(wep) || o.energy != 50 {
+		t.Errorf("no ammunition: energy %v", o.energy)
 	}
 }
 
@@ -206,7 +302,7 @@ func TestWeaponDerivation(t *testing.T) {
 		t.Fatalf("catalog turret_basic missing/not a weapon: %+v (ok=%v)", turret, ok)
 	}
 
-	o := fit(1000, []Module{{Mass: turret.Mass, Params: turret.Params}}, nil)
+	o := fit(1000, []Module{turretModule(t)}, nil)
 	if len(o.attrs.weapons) != 1 {
 		t.Fatalf("want 1 derived weapon, got %d", len(o.attrs.weapons))
 	}
@@ -240,8 +336,8 @@ func TestDevSpawnIsArmedCombatant(t *testing.T) {
 	if len(o.attrs.weapons) == 0 {
 		t.Fatalf("dev spawn should be armed")
 	}
-	if o.health <= 0 || o.shield <= 0 {
-		t.Fatalf("dev spawn should have full hull+shield, got %v/%v", o.health, o.shield)
+	if o.health != o.maxHealth() || o.shield != o.maxShield() || o.armour != o.attrs.armour || o.shield+o.armour <= 0 {
+		t.Fatalf("dev spawn should have full hull, shield and armour, got %v/%v/%v", o.health, o.shield, o.armour)
 	}
 	if len(o.cargo) == 0 {
 		t.Fatalf("dev spawn should carry ammunition to fire")

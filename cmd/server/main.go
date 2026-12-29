@@ -87,10 +87,14 @@ func main() {
 	} else {
 		slog.Warn("no sector found; world starts empty (run the admin seed)")
 	}
-	// Persist server-authoritative live state (position/health/shield) back to
+	// Persist server-authoritative live state (position, condition, hold, fitting) back to
 	// PostgreSQL off the tick loop (see game.World.runWriter, docs/database.md).
 	world.SetWriter(pool)
-	go world.Run(ctx)
+	saved := make(chan struct{})
+	go func() {
+		defer close(saved)
+		world.Run(ctx)
+	}()
 
 	// Read-only telemetry surface: live session/object/tick counts polled by the
 	// control tools (stackctl, later the admin console) over HTTP on AdminAddr.
@@ -142,13 +146,14 @@ func main() {
 
 	<-ctx.Done()
 	slog.Info("starraid server shutting down")
+	<-saved // the last changes have to reach the database before its pool closes
 }
 
 // worldSeed converts an object as the database returns it into what the world loads.
 func worldSeed(o db.SectorObject) game.Seed {
 	s := game.Seed{
 		ID: o.ID, X: o.X, Y: o.Y, Name: o.Name, TypeKey: o.TypeKey, BaseMass: o.BaseMass,
-		Slots: o.Slots, CargoCapacity: o.CargoVolume, Health: o.Health, Shield: o.Shield,
+		Slots: o.Slots, CargoCapacity: o.CargoVolume, Health: o.Health, Shield: o.Shield, Armour: o.Armour,
 	}
 	for _, m := range o.Modules {
 		s.Modules = append(s.Modules, game.Module(m))

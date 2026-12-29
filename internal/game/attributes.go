@@ -4,8 +4,7 @@ import "github.com/xuedi/starraid-server/internal/catalog"
 
 // Module is one module installed on an in-memory object: its mass plus the
 // behaviour parameters the derivation reads (role inferred from which params are
-// set — see catalog.ModuleParams). The identity and slot fields are only shown to
-// players; nothing is derived from them.
+// set — see catalog.ModuleParams).
 type Module struct {
 	Key       string // module_types.key
 	Name      string
@@ -14,140 +13,213 @@ type Module struct {
 	SlotIndex int    // counted per slot kind, from 0
 	Mass      int64
 	Params    catalog.ModuleParams
+	Tier      catalog.Tier
+	Off       bool // the player switched it off: it gives nothing and keeps its mass
 }
+
+// moduleOf returns a module of the catalog, installed in the given slot.
+func moduleOf(m catalog.Module, slot int, off bool) Module {
+	return Module{Key: m.Key, Name: m.Name, SizeClass: m.SizeClass, SlotKind: m.SlotKind, SlotIndex: slot,
+		Mass: m.Mass, Params: m.Params, Tier: m.Tier, Off: off}
+}
+
+// categoryModule is the cargo category of spare modules.
+const categoryModule = "module"
 
 // Cargo is one cargo stack: an item kind, its per-unit mass and volume, and
 // quantity. Mass contributes to total mass; the item key lets combat find
-// ammunition to consume.
+// ammunition to consume. A spare module is a stack of categoryModule whose item is its
+// module key.
 type Cargo struct {
-	Item       string // item_types.key (e.g. "ammunition"); "" for unkeyed stacks
+	Item       string // item_types.key or module_types.key; "" for unkeyed stacks
 	Name       string
+	Category   string
+	Tier       catalog.Tier // of a spare module
 	UnitMass   int64
 	UnitVolume int64
 	Quantity   int64
 }
 
-// weaponSpec is one derived, ready-to-fire weapon: the combat-resolution inputs
-// pulled out of a turret module's params (see catalog.ModuleParams weapon block).
-// Immutable per fitting; the live per-weapon cooldown/ammo state lives on Object.
-type weaponSpec struct {
-	name        string // display name of the turret module
-	damage      float64
-	weaponRange float64 // max engagement distance (world units)
-	cooldown    float64 // seconds between shots
-	ammoItem    string  // cargo item consumed per shot ("" → no ammo required)
-	ammoPerShot int64
+// spareModule returns a stack of spare modules.
+func spareModule(m catalog.Module, quantity int64) Cargo {
+	return Cargo{Item: m.Key, Name: m.Name, Category: categoryModule, Tier: m.Tier,
+		UnitMass: m.Mass, UnitVolume: m.Volume, Quantity: quantity}
 }
+
+// weaponSpec is one derived, ready-to-fire weapon: the combat-resolution inputs
+// pulled out of a weapon module's params (see catalog.ModuleParams weapon block).
+// Immutable per fitting; the live per-weapon cooldown lives on Object.
+type weaponSpec struct {
+	slot          slotRef // where the module sits, identifies the weapon
+	name          string  // display name of the module
+	class         string  // catalog.Cannon, Laser or Missile; "" = no strengths or weaknesses
+	damage        float64
+	weaponRange   float64 // max engagement distance (world units)
+	cooldown      float64 // seconds between shots
+	ammoItem      string  // cargo item consumed per shot ("" → no ammo required)
+	ammoPerShot   int64
+	energyPerShot float64
+}
+
+// slotRef names one slot of an object.
+type slotRef struct {
+	kind  string
+	index int
+}
+
+func (m Module) slot() slotRef { return slotRef{m.SlotKind, m.SlotIndex} }
+
+// builtinEnergy is the energy store every ship has without a battery. PLACEHOLDER.
+const builtinEnergy = 300.0
 
 // attrs are the attributes DERIVED from an object's class base + installed
 // modules + cargo, cached on the object and recomputed on change (objects.md:
-// "computed once, cached on change"). Movement reads maxSpeed; the rest are
-// server-internal until a later HUD/protocol slice carries them.
+// "computed once, cached on change").
 type attrs struct {
-	totalMass       int64 // goes down with every shot (see consumeAmmo)
-	loadedMass      int64 // total mass when last derived — hull strength follows this one
+	totalMass       int64 // goes down with every shot (see consumeShot)
 	thrust          float64
 	maxSpeed        float64 // world units/s; 0 if no active thruster
 	powerProduction float64
-	powerDraw       float64      // actual draw after the overdraw cutoff
-	shieldCapacity  float64      // 0 if the shield is cut by overdraw
-	shieldRecharge  float64      // Σ recharge rate of active shields (shield units/s)
+	powerDraw       float64 // of the running modules
+	shieldCapacity  float64
+	shieldRecharge  float64 // Σ recharge rate of the running shields (shield units/s)
+	armour          float64 // Σ armour of the plates, undamaged
+	energyCapacity  float64
 	scanner         float64      // Σ sensor strength — drives interest management (perception)
+	scanReach       float64      // factor on the range of manual scans, at least 1
 	jammer          float64      // Σ jamming strength — shortens the range at which others detect it
 	decoy           float64      // Σ decoy strength — weaker sensors get false scan details
-	weapons         []weaponSpec // derived turrets — combat resolution reads these
+	weapons         []weaponSpec // running weapons — combat resolution reads these
 	thrusterActive  bool
 	shieldActive    bool
-	moduleRunning   []bool // index-aligned to Object.modules: false = cut by overdraw
+	moduleRunning   []bool // index-aligned to Object.modules: false = switched off or cut
+}
+
+// spare is the power nothing uses. It fills the energy store.
+func (a attrs) spare() float64 { return max(a.powerProduction-a.powerDraw, 0) }
+
+// Power consumers in the order in which they are cut, see powerCut.
+const (
+	useWeapon = iota
+	useJammer
+	useSensor
+	useThruster
+	useShield
+	useNothing // everything else, never cut
+)
+
+func powerUse(p catalog.ModuleParams) int {
+	switch {
+	case p.Damage > 0:
+		return useWeapon
+	case p.Jammer > 0 || p.Decoy > 0:
+		return useJammer
+	case p.Scanner > 0 || p.ScanReach > 0:
+		return useSensor
+	case p.Thrust > 0:
+		return useThruster
+	case p.ShieldCapacity > 0:
+		return useShield
+	}
+	return useNothing
+}
+
+// powerCut is the overdraw cutoff (docs/power.md). No fitting that needs more power than
+// it has can be made any more, but ships in older databases may have one. If the
+// switched-on modules draw more than the generators make, whole groups are shut down in
+// this order until the rest fits: weapons, jammers (with decoys), sensors, thrusters,
+// shields. It returns the first group that stays on.
+func powerCut(modules []Module) (firstOn int) {
+	var production, draw float64
+	var byUse [useNothing + 1]float64
+	for _, m := range modules {
+		if !m.Off {
+			production += m.Params.PowerOutput
+			draw += m.Params.PowerDraw
+			byUse[powerUse(m.Params)] += m.Params.PowerDraw
+		}
+	}
+	for draw > production && firstOn < useNothing {
+		draw -= byUse[firstOn]
+		firstOn++
+	}
+	return firstOn
+}
+
+// missingPower is how much more power the switched-on modules need than there is.
+func missingPower(modules []Module) float64 {
+	missing := 0.0
+	for _, m := range modules {
+		if !m.Off {
+			missing += m.Params.PowerDraw - m.Params.PowerOutput
+		}
+	}
+	return max(missing, 0)
 }
 
 // recompute derives o.attrs from its base mass + modules + cargo. Pure over those
-// inputs (no I/O, no clock). Power: generators produce, thruster/shield consume;
-// if draw exceeds production, consumers are disabled by fixed priority — thruster
-// first, then shield — until draw ≤ production (power.md overdraw cutoff). Speed
-// is Σthrust / totalMass while the thruster is powered, else 0; a heavier (laden)
-// object is therefore slower than an empty one.
+// inputs (no I/O, no clock). Only running modules give anything; every module counts
+// with its mass. Speed is Σthrust / totalMass; a heavier (laden) object is therefore
+// slower than an empty one.
 func (o *Object) recompute() {
-	mass := o.baseMass
-	var production, thrust, thrusterDraw, shieldDraw, shieldCap, shieldRech, scanner, jammer, decoy float64
-	var weapons []weaponSpec
-	for _, m := range o.modules {
-		mass += m.Mass
+	a := attrs{totalMass: o.baseMass, energyCapacity: builtinEnergy, scanReach: 1, moduleRunning: make([]bool, len(o.modules))}
+	firstOn := powerCut(o.modules)
+	for i, m := range o.modules {
+		a.totalMass += m.Mass
 		p := m.Params
-		production += p.PowerOutput
-		if p.Thrust > 0 {
-			thrust += p.Thrust
-			thrusterDraw += p.PowerDraw
+		if m.Off || powerUse(p) < firstOn {
+			continue
 		}
-		if p.ShieldCapacity > 0 {
-			shieldDraw += p.PowerDraw
-			shieldCap += p.ShieldCapacity
-			shieldRech += p.RechargeRate
-		}
-		// Sensor/jammer feed interest management (perception), not the movement
-		// or overdraw model. Their PowerDraw is not yet in the power budget — the
-		// placeholder power model only gates thruster then shield (power.md).
-		scanner += p.Scanner
-		jammer += p.Jammer
-		decoy += p.Decoy
-		// Weapons (Damage>0). Not in the power budget yet either; a fitted turret
-		// is always ready to fire (combat resolution gates on range/cooldown/ammo).
+		a.moduleRunning[i] = true
+		a.powerProduction += p.PowerOutput
+		a.powerDraw += p.PowerDraw
+		a.thrust += p.Thrust
+		a.shieldCapacity += p.ShieldCapacity
+		a.shieldRecharge += p.RechargeRate
+		a.armour += p.Armour
+		a.energyCapacity += p.EnergyCapacity
+		a.scanner += p.Scanner
+		a.scanReach = max(a.scanReach, p.ScanReach) // a second scanner does not add to the first
+		a.jammer += p.Jammer
+		a.decoy += p.Decoy
 		if p.Damage > 0 {
-			weapons = append(weapons, weaponSpec{
-				name:   m.Name,
+			a.weapons = append(a.weapons, weaponSpec{
+				slot: m.slot(), name: m.Name, class: p.WeaponClass,
 				damage: p.Damage, weaponRange: p.Range, cooldown: p.Cooldown,
-				ammoItem: p.AmmoItem, ammoPerShot: p.AmmoPerShot,
+				ammoItem: p.AmmoItem, ammoPerShot: p.AmmoPerShot, energyPerShot: p.EnergyPerShot,
 			})
 		}
 	}
 	for _, c := range o.cargo {
-		mass += c.UnitMass * c.Quantity
+		a.totalMass += c.UnitMass * c.Quantity
 	}
-
-	// Overdraw cutoff: cut the thruster first, then the shield, until the
-	// remaining draw fits production.
-	thrusterActive, shieldActive := true, true
-	if thrusterDraw+shieldDraw > production {
-		thrusterActive = false
-		if shieldDraw > production {
-			shieldActive = false
-		}
-	}
-
-	// The same decision per module, for display. Whatever the cutoff does not cover
-	// (generators, and for now sensors, jammers and turrets) always runs.
-	running := make([]bool, len(o.modules))
-	for i, m := range o.modules {
-		cut := (m.Params.Thrust > 0 && !thrusterActive) || (m.Params.ShieldCapacity > 0 && !shieldActive)
-		running[i] = !cut
-	}
-
+	a.thrusterActive = firstOn <= useThruster
+	a.shieldActive = firstOn <= useShield
+	a.maxSpeed = speedFor(a.thrust, a.totalMass)
+	o.attrs = a
 	o.infoRev++ // the readout is built from what is derived here (see InfoSince)
-	o.attrs = attrs{
-		totalMass:       mass,
-		loadedMass:      mass,
-		powerProduction: production,
-		scanner:         scanner,
-		jammer:          jammer,
-		decoy:           decoy,
-		weapons:         weapons,
-		thrusterActive:  thrusterActive,
-		shieldActive:    shieldActive,
-		moduleRunning:   running,
+	// Live health/shield/armour/energy are current-value state on the object, not derived
+	// caps: stamped on entry (stampFull) and changed by the tick and by refits.
+}
+
+// capacity is the volume of the hold: that of the class and of every fitted cargo bay.
+// Bays count even while switched off. Otherwise a switch would leave cargo without a
+// place to be.
+func (o *Object) capacity() int64 {
+	v := o.cargoCapacity
+	for _, m := range o.modules {
+		v += m.Params.CargoVolume
 	}
-	if thrusterActive {
-		o.attrs.powerDraw += thrusterDraw
-		o.attrs.thrust = thrust
-		o.attrs.maxSpeed = speedFor(thrust, mass)
+	return v
+}
+
+// usedVolume is how much of the hold is taken.
+func (o *Object) usedVolume() int64 {
+	var v int64
+	for _, c := range o.cargo {
+		v += c.UnitVolume * c.Quantity
 	}
-	if shieldActive {
-		o.attrs.powerDraw += shieldDraw
-		o.attrs.shieldCapacity = shieldCap
-		o.attrs.shieldRecharge = shieldRech
-	}
-	// Live health/shield are current-value state on the object (not derived caps):
-	// stamped on entry (stampFull) and charged each tick (rechargeShield). The
-	// derived caps this feeds are shieldCapacity (here) and maxHealth (world.go).
+	return v
 }
 
 func speedFor(thrust float64, mass int64) float64 {

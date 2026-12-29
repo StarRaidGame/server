@@ -23,6 +23,7 @@ import (
 func dialWorld(t *testing.T, seeds ...game.Seed) net.Conn {
 	t.Helper()
 	w := game.New()
+	w.SetSpawnLoadout(0)
 	w.Load(seeds)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -88,7 +89,8 @@ func TestCargoUpdateOnShots(t *testing.T) {
 		t.Fatalf("while idle: want one SelfInfo and one CargoUpdate, got %d and %d", len(infos), len(cargo))
 	}
 	full := ammo(cargo[0])
-	if full <= 0 || cargo[0].UsedVolume != full || cargo[0].CapacityVolume != 50 {
+	others := cargo[0].UsedVolume - full
+	if full <= 0 || others < 0 || cargo[0].CapacityVolume != 300 {
 		t.Fatalf("initial CargoUpdate: %v", cargo[0])
 	}
 
@@ -98,7 +100,7 @@ func TestCargoUpdateOnShots(t *testing.T) {
 		t.Fatalf("while firing: want about 3 CargoUpdates, got %d", len(cargo))
 	}
 	for i, cu := range cargo {
-		if want := full - int64(i) - 1; ammo(cu) != want || cu.UsedVolume != want {
+		if want := full - int64(i) - 1; ammo(cu) != want || cu.UsedVolume != want+others {
 			t.Fatalf("CargoUpdate %d: want %d left, got %v", i, want, cu)
 		}
 	}
@@ -159,19 +161,22 @@ func TestScanWireGating(t *testing.T) {
 			Slots: []catalog.Slot{{Kind: "internal", Size: "N", Count: 4}}, CargoCapacity: 200,
 			Modules: []game.Module{
 				{Key: "gen", Name: "Gen", SizeClass: "N", SlotKind: "internal", SlotIndex: 0, Mass: 1,
-					Params: catalog.ModuleParams{PowerOutput: 100}},
+					Params: catalog.ModuleParams{PowerOutput: 100, EnergyCapacity: 50}, Tier: catalog.TierCommon},
 				{Key: "all", Name: "All", SizeClass: "N", SlotKind: "internal", SlotIndex: 1, Mass: 1,
 					Params: catalog.ModuleParams{ShieldCapacity: 5, RechargeRate: 1, PowerDraw: 1, Thrust: 9000,
-						Scanner: 10, Jammer: 10, Damage: 5, Range: 5, Cooldown: 1, AmmoItem: "ammunition", AmmoPerShot: 1}},
+						Scanner: 10, Jammer: 10, Damage: 5, Range: 5, Cooldown: 1, AmmoItem: "ammunition", AmmoPerShot: 1,
+						Armour: 9, WeaponClass: catalog.Cannon, EnergyPerShot: 3}},
 			},
-			Cargo: []game.Cargo{{Item: "ammunition", Name: "Ammunition", UnitMass: 2, UnitVolume: 1, Quantity: 50}},
+			Cargo: []game.Cargo{{Item: "ammunition", Name: "Ammunition", Category: "ammunition", UnitMass: 2, UnitVolume: 1, Quantity: 50},
+				{Item: "shield_basic", Name: "Shield Generator", Category: "module", Tier: catalog.TierRare, UnitMass: 9, UnitVolume: 4, Quantity: 1}},
 		}
 	}
 	conn := dialWorld(t, ship(1, 100), ship(2, 5000), ship(3, 8000))
 
 	everything := map[string]bool{}
 	allFields((&pb.SelfInfo{}).ProtoReflect().Descriptor(), "", everything)
-	levels := map[int64]struct { // by position
+	delete(everything, "modules.enabled") // the owner's switch is never told
+	levels := map[int64]struct {          // by position
 		level  pb.ScanLevel
 		fields []string
 	}{

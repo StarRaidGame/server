@@ -13,22 +13,6 @@ import (
 	"github.com/xuedi/starraid-server/internal/catalog"
 )
 
-// Dev/offline spawns (bots, offline auth) have no DB-loaded ship to derive from,
-// so they are fitted as a standard armed skiff composed from the catalog — a
-// fully mobile, armed, destroyable combatant (the Phase-5 bots fight with this),
-// rather than the old inert bare hull. Numbers live in the catalog.
-const (
-	devSpawnClass    = "skiff"
-	devSpawnAmmoItem = "ammunition"
-	devSpawnAmmoQty  = 200
-)
-
-// devSpawnModuleKeys is the dev/offline loadout: generator + shield + thruster +
-// turret + sensor (fits the skiff's 3 internal + 2 external slots).
-var devSpawnModuleKeys = []string{
-	"gen_hydrogen_basic", "shield_basic", "thruster_ion", "turret_basic", "sensor_basic",
-}
-
 // Object is a single unit of simulation (see docs/objects.md — everything is an
 // object): id + position + an optional move target, plus its per-instance fitting
 // (modules + cargo) and the attributes DERIVED and cached from that fitting.
@@ -50,27 +34,37 @@ type Object struct {
 	attrs    attrs    // derived + cached from baseMass+modules+cargo (recompute)
 
 	slots         []catalog.Slot // slot capacity of the hull class
-	cargoCapacity int64          // hold volume of the hull class
+	cargoCapacity int64          // hold volume of the hull class, without cargo bays
 
 	// Change counters, so a session can ask "anything new?" without comparing
-	// content (see InfoSince, CargoSince). recompute advances infoRev; whoever
-	// changes cargo must advance cargoRev.
-	infoRev  uint64
-	cargoRev uint64
+	// content (see InfoSince, CargoSince), and the writer knows what to save. recompute
+	// advances infoRev; whoever changes cargo or modules must call cargoChanged or
+	// fittingChanged.
+	infoRev    uint64
+	cargoRev   uint64
+	fittingRev uint64
 
 	// Combat current-value state (the derived CAPS live in attrs). health is the
 	// live hull — destroyed at <= 0; shield is the live buffer, recharging toward
 	// attrs.shieldCapacity each tick (see rechargeShield). Stamped full on entry
 	// unless a persisted value survives (stampFull / Load).
+	// armour lies between them and only gets less; read it with armourNow. energy is
+	// the store of energy weapons, filled by spare power.
 	health float64
 	shield float64
+	armour float64
+	energy float64
 
 	// Combat intent + live weapon state (set via SetFire/CeaseFire, resolved in
-	// Tick — server-authoritative; clients/bots send intent only). cooldowns is
-	// index-aligned to attrs.weapons: remaining seconds until each turret can fire.
+	// Tick — server-authoritative; clients/bots send intent only). cooldowns holds the
+	// seconds until the weapon in a slot can fire again; a slot without an entry is ready.
 	targetID  uint64
 	firing    bool
-	cooldowns []float64
+	cooldowns map[slotRef]float64
+
+	// lastFight is when it last fired or was hit, if it ever did (see combatWait).
+	lastFight time.Duration
+	fought    bool
 
 	// Sensors: the reference point of the rough position (see trackRough), what the
 	// last false scan of this object said, and when it was last warned about each ship
@@ -81,12 +75,17 @@ type Object struct {
 	scanWarned     map[uint64]time.Time
 
 	// Persistence: persistent is true for DB-loaded objects (they own a row);
-	// dev/offline spawns are false and never written back. dirty marks that the
-	// server-authoritative live state (position/health/shield) changed since the
-	// last flush (see flushState). Set on move/recharge/damage.
-	persistent bool
-	dirty      bool
+	// dev/offline spawns are false and never written back. dirty marks that something
+	// that is saved changed since the last flush (see flushState). savedCargo and
+	// savedFitting are the revisions of hold and fitting the database has.
+	persistent               bool
+	dirty                    bool
+	savedCargo, savedFitting uint64
 }
+
+// cargoChanged and fittingChanged must follow every change of the hold or the modules.
+func (o *Object) cargoChanged()   { o.cargoRev++; o.dirty = true }
+func (o *Object) fittingChanged() { o.fittingRev++; o.dirty = true }
 
 // ObjectState is a complete snapshot of an Object, for its owner only: rounded
 // position, class key and combat stats. What others get is a Contact (sensors.go).
@@ -95,6 +94,8 @@ type ObjectState struct {
 	X, Y    int64
 	TypeKey string
 	Stats   CombatStats
+	// The energy store. Never told to anybody else.
+	Energy, MaxEnergy float64
 }
 
 // CombatStats is the wire-ready combat snapshot of an object: live values with
@@ -106,25 +107,24 @@ type CombatStats struct {
 	Shield, MaxShield float64
 	Power, MaxPower   float64
 	Faction           uint32
+	Armour, MaxArmour float64
 }
 
 // snapshot returns the wire-ready state of o.
 func (o *Object) snapshot() ObjectState {
-	return ObjectState{ID: o.ID, X: round(o.x), Y: round(o.y), TypeKey: o.typeKey, Stats: o.combatStats()}
+	return ObjectState{ID: o.ID, X: round(o.x), Y: round(o.y), TypeKey: o.typeKey, Stats: o.combatStats(),
+		Energy: o.energy, MaxEnergy: o.attrs.energyCapacity}
 }
 
 // combatStats builds the wire combat snapshot from live state + derived caps.
 // power is production headroom (spare = production − draw, floored at 0); the
 // power model is a placeholder (power.md).
 func (o *Object) combatStats() CombatStats {
-	spare := o.attrs.powerProduction - o.attrs.powerDraw
-	if spare < 0 {
-		spare = 0
-	}
 	return CombatStats{
 		Health: o.health, MaxHealth: o.maxHealth(),
 		Shield: o.shield, MaxShield: o.maxShield(),
-		Power: spare, MaxPower: o.attrs.powerProduction,
+		Power: o.attrs.spare(), MaxPower: o.attrs.powerProduction,
+		Armour: o.armourNow(), MaxArmour: o.attrs.armour,
 		Faction: 0, // TBD until factions land (docs/factions.md)
 	}
 }
@@ -138,48 +138,45 @@ func (o *Object) maxShield() float64 { return o.attrs.shieldCapacity }
 // maxHealth is the object's hull capacity (see deriveMaxHealth).
 func (o *Object) maxHealth() float64 { return deriveMaxHealth(o) }
 
+// armourNow is the armour the running plates offer. o.armour can be more after a plate
+// was switched off: it is then still there when the plate is switched on again, so a
+// wrong click costs nothing, and nothing is gained either.
+func (o *Object) armourNow() float64 { return min(o.armour, o.attrs.armour) }
+
 // healthBaseFloor / healthPerMass are PLACEHOLDER hull-capacity coefficients
-// (author decision — do not treat as final): a small base floor so even a bare
-// hull is not instantly dead, plus a fraction of total mass so a bigger hull is
-// tankier (size-aware, docs/objects.md).
+// (author decision — do not treat as final).
 const (
-	healthBaseFloor = 100.0
-	healthPerMass   = 0.5
+	healthBaseFloor = 750.0
+	healthPerMass   = 0.1
 )
 
-// deriveMaxHealth is the PLACEHOLDER hull-capacity derivation. Interim: base floor
-// + a fraction of derived total mass — deterministic, not invented balance. The
-// real model (a hull/armour MODULE param + a class base, module-derived per
-// docs/domain-model.md) is a parked TBD; keep the whole rule inside this one
-// helper so locking that decision is a one-function change.
+// deriveMaxHealth is the PLACEHOLDER hull-capacity derivation: a base floor + a fraction
+// of the hull's own mass. Modules and cargo do not count: armour is what a player adds to
+// survive longer, and heavy cargo must not do the same. It also means that a refit never
+// changes the hull. Keep the whole rule inside this one helper.
 func deriveMaxHealth(o *Object) float64 {
-	return healthBaseFloor + healthPerMass*float64(o.attrs.loadedMass)
+	return healthBaseFloor + healthPerMass*float64(o.baseMass)
 }
 
-// stampFull sets the object to full hull and shield from its derived caps. Used
-// when an object enters the world with no persisted combat state — a fresh dev
-// spawn, or a DB row whose health/shield are NULL (Load).
+// stampFull sets the object to full hull, shield, armour and energy from its derived
+// caps. Used when an object enters the world with no persisted combat state — a fresh dev
+// spawn, or a DB row whose health/shield/armour are NULL (Load).
 func (o *Object) stampFull() {
 	o.health = o.maxHealth()
 	o.shield = o.maxShield()
+	o.armour = plating(o.modules)
+	o.energy = o.attrs.energyCapacity
 }
 
 // rechargeShield charges the shield toward its capacity over dt at the derived
-// recharge rate. PLACEHOLDER dynamics (power.md TBD): recharge halts when the
-// shield is cut by overdraw or there is no spare power (production ≤ draw); the
-// real fuel-burn / energy-buffer model is parked. Clamps at capacity.
+// recharge rate. The power for it is what the shield module draws, so a shield that runs
+// recharges. Clamps at capacity.
 func (o *Object) rechargeShield(dt float64) {
 	cap := o.attrs.shieldCapacity
-	if !o.attrs.shieldActive || o.attrs.shieldRecharge <= 0 || o.shield >= cap {
+	if o.attrs.shieldRecharge <= 0 || o.shield >= cap {
 		return
 	}
-	if o.attrs.powerProduction-o.attrs.powerDraw <= 0 {
-		return // no spare power to feed the shield
-	}
-	o.shield += o.attrs.shieldRecharge * dt
-	if o.shield > cap {
-		o.shield = cap
-	}
+	o.shield = min(o.shield+o.attrs.shieldRecharge*dt, cap)
 	o.dirty = true // shield changed — flag for write-back
 }
 
@@ -200,8 +197,12 @@ type World struct {
 	objects map[uint64]*Object
 	nextID  uint64 // last id given to a dev spawn (see ephemeralIDBase)
 
+	// clock is the simulated time since the world started.
+	clock time.Duration
+
 	// spawnX/Y is where dev/offline spawns appear (see SetSpawnPoint).
 	spawnX, spawnY float64
+	spawnLoadout   *loadout // nil = a random one
 
 	// Interest management: what an observer gets depends on its sensors (see Observe).
 	// TODO: active-area clusters and a spatial index (Observe is O(n) per observer —
@@ -216,32 +217,21 @@ type World struct {
 	// decoyRNG makes up false scan details (see decoy.go).
 	decoyRNG *randv2.Rand
 
-	// Persistence write-back (see flushState / runWriter). writer is nil when
-	// persistence is disabled (tests/dev). pendingDeletes holds DB-backed ids
-	// destroyed since the last flush, to remove their rows.
+	// Persistence write-back (see persist.go). writer is nil when persistence is disabled
+	// (tests/dev). pendingDeletes holds DB-backed ids that were destroyed and whose rows
+	// still have to go. saveNow wakes the writer before its next turn.
 	writer         StateWriter
 	pendingDeletes map[uint64]bool
-}
-
-// StateWriter persists server-authoritative live state back to the datastore
-// (PostgreSQL). *db.Pool satisfies it structurally; a fake is used in tests. All
-// calls run OFF the tick loop (a separate writer goroutine, see runWriter) so a
-// slow write never stalls the simulation (docs/server.md, docs/database.md).
-type StateWriter interface {
-	UpdateObjectState(ctx context.Context, id uint64, x, y, health, shield int64) error
-	DeleteObject(ctx context.Context, id uint64) error
+	saveNow        chan struct{}
 }
 
 // New creates an empty world. Real startup loads the world setting and
 // active-area objects from the database.
 func New() *World {
-	return &World{objects: make(map[uint64]*Object), nextID: ephemeralIDBase, rng: rand.Float64, pendingDeletes: map[uint64]bool{},
+	return &World{objects: make(map[uint64]*Object), nextID: ephemeralIDBase, rng: rand.Float64,
+		pendingDeletes: map[uint64]bool{}, saveNow: make(chan struct{}, 1),
 		decoyRNG: randv2.New(randv2.NewPCG(randv2.Uint64(), randv2.Uint64()))}
 }
-
-// SetWriter attaches the persistence writer (nil disables write-back — the
-// default for tests/dev). Call once at startup, before Run.
-func (w *World) SetWriter(writer StateWriter) { w.writer = writer }
 
 // SetSpawnPoint sets where dev/offline spawns appear: the centre of the starting
 // sector. Without it they appear at the galactic origin, which is only right for a
@@ -258,44 +248,14 @@ func (w *World) SpawnFor() ObjectState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.nextID++
-	obj := newDevObject(w.nextID)
+	fitting := devLoadouts[randv2.IntN(len(devLoadouts))]
+	if w.spawnLoadout != nil {
+		fitting = *w.spawnLoadout
+	}
+	obj := newDevObject(w.nextID, fitting)
 	obj.x, obj.y = w.spawnX, w.spawnY
 	w.objects[obj.ID] = obj
 	return obj.snapshot()
-}
-
-// newDevObject builds a fresh dev/offline-spawn object: a standard armed skiff
-// composed from the catalog (see devSpawnModuleKeys), carrying ammunition to
-// fire, with full hull/shield stamped from its derived caps. Used when a
-// connection has no DB-loaded ship (dev/offline auth, dispatcher bots) so those
-// objects are mobile, armed, and destroyable rather than inert.
-func newDevObject(id uint64) *Object {
-	// It needs a name: a scan that finds none would tell a bot from a player.
-	obj := &Object{ID: id, typeKey: devSpawnClass, name: shipNames[randv2.IntN(len(shipNames))]}
-	if c, ok := catalog.ClassByKey(devSpawnClass); ok {
-		obj.baseMass = c.BaseMass
-		obj.slots = c.Slots
-		obj.cargoCapacity = c.BaseCargoVolume
-	}
-	nextSlot := map[string]int{} // next free slot index per slot kind
-	for _, k := range devSpawnModuleKeys {
-		if m, ok := catalog.ModuleByKey(k); ok {
-			obj.modules = append(obj.modules, Module{
-				Key: m.Key, Name: m.Name, SizeClass: m.SizeClass,
-				SlotKind: m.SlotKind, SlotIndex: nextSlot[m.SlotKind],
-				Mass: m.Mass, Params: m.Params,
-			})
-			nextSlot[m.SlotKind]++
-		}
-	}
-	if it, ok := catalog.ItemByKey(devSpawnAmmoItem); ok {
-		obj.cargo = append(obj.cargo, Cargo{
-			Item: it.Key, Name: it.Name, UnitMass: it.Mass, UnitVolume: it.Volume, Quantity: devSpawnAmmoQty,
-		})
-	}
-	obj.recompute()
-	obj.stampFull()
-	return obj
 }
 
 // Despawn removes the object with the given id (called when its controlling
@@ -316,7 +276,8 @@ type Seed struct {
 	TypeKey  string
 	BaseMass int64
 	Slots    []catalog.Slot
-	// CargoCapacity is the hold volume. Loaded cargo may exceed it.
+	// CargoCapacity is the hold volume of the class, without cargo bays. Loaded cargo may
+	// exceed it.
 	CargoCapacity int64
 	Modules       []Module
 	Cargo         []Cargo
@@ -325,6 +286,7 @@ type Seed struct {
 	// the write-back slice). Ints because the DB column is INT and the wire rounds.
 	Health *int64
 	Shield *int64
+	Armour *int64
 }
 
 // Load inserts objects read from the database at boot, preserving their real ids
@@ -343,11 +305,15 @@ func (w *World) Load(seeds []Seed) {
 		}
 		obj.recompute()
 		obj.stampFull() // full hull/shield unless the DB carries persisted values
+		// Saved values can be above the maximum if the numbers in the catalog changed.
 		if s.Health != nil {
-			obj.health = float64(*s.Health)
+			obj.health = min(float64(*s.Health), obj.maxHealth())
 		}
 		if s.Shield != nil {
-			obj.shield = float64(*s.Shield)
+			obj.shield = min(float64(*s.Shield), obj.maxShield())
+		}
+		if s.Armour != nil {
+			obj.armour = min(float64(*s.Armour), plating(obj.modules))
 		}
 		w.objects[s.ID] = obj
 	}
@@ -407,9 +373,11 @@ func (w *World) Tick(dt time.Duration) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.clock += dt
 	for _, obj := range w.objects {
-		obj.rechargeShield(sec) // regenerate the shield buffer from spare power
-		obj.coolWeapons(sec)    // advance per-weapon cooldowns toward ready
+		obj.rechargeShield(sec)
+		obj.fillEnergy(sec)
+		obj.coolWeapons(sec) // advance per-weapon cooldowns toward ready
 		if !obj.hasTarget {
 			continue
 		}
@@ -438,7 +406,8 @@ func (w *World) Tick(dt time.Duration) {
 }
 
 // Run drives the tick loop until ctx is cancelled. When a persistence writer is
-// attached it also starts the write-back goroutine (see runWriter).
+// attached it also runs the write-back goroutine (see runWriter), and returns only after
+// that has saved the last state.
 func (w *World) Run(ctx context.Context) {
 	const interval = 100 * time.Millisecond // ~10 Hz placeholder; real rate is adaptive
 	t := time.NewTicker(interval)
@@ -446,7 +415,9 @@ func (w *World) Run(ctx context.Context) {
 	slog.Info("world loop started", "interval", interval)
 
 	if w.writer != nil {
-		go w.runWriter(ctx)
+		saved := make(chan struct{})
+		go func() { defer close(saved); w.runWriter(ctx) }()
+		defer func() { <-saved }()
 	}
 
 	last := time.Now()
@@ -458,74 +429,6 @@ func (w *World) Run(ctx context.Context) {
 		case now := <-t.C:
 			w.Tick(now.Sub(last))
 			last = now
-		}
-	}
-}
-
-// flushInterval is the placeholder write-back cadence (docs/server.md §5 flush
-// cadence = TBD). Slow relative to the tick so dirty state coalesces into few
-// writes; the writer runs off the tick loop so this never stalls the simulation.
-const flushInterval = 2 * time.Second
-
-// runWriter periodically flushes dirty state to the datastore on its OWN
-// goroutine, so a slow DB write never blocks the tick loop. A final best-effort
-// flush runs on shutdown.
-func (w *World) runWriter(ctx context.Context) {
-	t := time.NewTicker(flushInterval)
-	defer t.Stop()
-	slog.Info("world writer started", "interval", flushInterval)
-	for {
-		select {
-		case <-ctx.Done():
-			w.flushState(context.Background()) // final flush (best-effort)
-			slog.Info("world writer stopped")
-			return
-		case <-t.C:
-			w.flushState(ctx)
-		}
-	}
-}
-
-// stateRow is a snapshot of one object's persistent fields, captured under the
-// lock so the DB write itself runs unlocked.
-type stateRow struct {
-	id             uint64
-	x, y           int64
-	health, shield int64
-}
-
-// flushState writes every dirty, DB-backed object's live state and removes the
-// rows of destroyed objects. The dirty set + deletes are snapshotted UNDER the
-// lock (fast); the DB I/O runs unlocked so the tick loop is never blocked. Only
-// server-authoritative fields (position/health/shield) are written — the
-// server-vs-admin field-authority reconciliation stays a TBD (docs/database.md).
-func (w *World) flushState(ctx context.Context) {
-	if w.writer == nil {
-		return
-	}
-	w.mu.Lock()
-	var rows []stateRow
-	for _, o := range w.objects {
-		if o.persistent && o.dirty {
-			rows = append(rows, stateRow{o.ID, round(o.x), round(o.y), round(o.health), round(o.shield)})
-			o.dirty = false
-		}
-	}
-	var deletes []uint64
-	for id := range w.pendingDeletes {
-		deletes = append(deletes, id)
-		delete(w.pendingDeletes, id)
-	}
-	w.mu.Unlock()
-
-	for _, r := range rows {
-		if err := w.writer.UpdateObjectState(ctx, r.id, r.x, r.y, r.health, r.shield); err != nil {
-			slog.Warn("state flush failed", "id", r.id, "err", err)
-		}
-	}
-	for _, id := range deletes {
-		if err := w.writer.DeleteObject(ctx, id); err != nil {
-			slog.Warn("object delete flush failed", "id", id, "err", err)
 		}
 	}
 }

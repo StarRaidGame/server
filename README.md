@@ -53,9 +53,26 @@ STARRAID_DEV_SECRET=s3cr3t just run
 just run -user dev -secret s3cr3t
 ```
 
+Protocol version and oldest accepted client version are both 3.
+
+## Tests
+
+`just test`. The tests that need PostgreSQL run only if `STARRAID_TEST_DATABASE_URL` names a
+throwaway server; `DATABASE_URL` is deliberately not used:
+
+```sh
+docker run -d --rm --name starraid-test -e POSTGRES_USER=starraid -e POSTGRES_PASSWORD=starraid \
+  -e POSTGRES_DB=starraid -p 55432:5432 postgres:18
+STARRAID_TEST_DATABASE_URL='postgres://starraid:starraid@localhost:55432/starraid?sslmode=disable' just test
+```
+
+After a change to the module numbers, look at the balance reports:
+`go test ./internal/game -v -run 'NoFittingIsBest|EqualShips|WeaponTriangle|CommonCanBeatRare|DuelTable'`.
+
 ## Layout
 
 `cmd/server` (entry) · `internal/config` · `internal/wire` (framing + codec) ·
 `internal/auth` (authenticator + dev stub) · `internal/session` (handshake state machine) ·
-`internal/game` (world + tick loop). The DB schema + migrations will live here too (the server
-owns them — see [../docs/database.md](../docs/database.md)).
+`internal/game` (world, tick loop, combat, sensors, fitting) · `internal/catalog` (ship classes,
+modules and items, defined in code and synced to the DB) · `internal/db` (queries + migrations; the
+server owns the schema — see [../docs/database.md](../docs/database.md)).

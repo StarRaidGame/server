@@ -59,7 +59,7 @@ func testShip(t *testing.T, id uint64, class string, x, y int64, modules ...stri
 			t.Fatalf("no module %q", key)
 		}
 		s.Modules = append(s.Modules, game.Module{Key: m.Key, Name: m.Name, SizeClass: m.SizeClass,
-			SlotKind: m.SlotKind, SlotIndex: next[m.SlotKind], Mass: m.Mass, Params: m.Params})
+			SlotKind: m.SlotKind, SlotIndex: next[m.SlotKind], Mass: m.Mass, Params: m.Params, Tier: m.Tier})
 		next[m.SlotKind]++
 	}
 	return s
@@ -73,6 +73,25 @@ type oracle struct {
 	jammer map[uint64]float64
 	level  map[uint64]pb.SensorLevel // by object, as last expected
 	locked uint64                    // object of the last successful scan
+	fought time.Time                 // last shot or hit the client was told of
+}
+
+// access is what the client may be told about refitting. It is worked out from messages
+// the client gets anyway: a missed shot from out of the dark must not show here.
+func (o *oracle) access(now time.Time, stations ...uint64) (want *pb.FittingAccess, unsure bool) {
+	near := false
+	for _, id := range stations {
+		dist, _, _, _ := o.distanceAndRange(id)
+		near = near || dist <= 2500
+		unsure = unsure || math.Abs(dist-2500) < 2
+	}
+	switch {
+	case !near:
+		return &pb.FittingAccess{Reason: pb.FittingProblemKind_FITTING_PROBLEM_KIND_NO_STATION}, unsure
+	case now.Sub(o.fought) < 10*time.Second:
+		return &pb.FittingAccess{Reason: pb.FittingProblemKind_FITTING_PROBLEM_KIND_IN_COMBAT}, unsure
+	}
+	return &pb.FittingAccess{Allowed: true}, unsure
 }
 
 const oracleScanner = 100 // the recorded ship has one basic sensor
@@ -135,9 +154,18 @@ func (o *oracle) expect(id uint64) (want *pb.ObjectUpdate, unsure bool) {
 	if o.locked == id && dist <= reach*0.65 {
 		s := st.Stats
 		want.Stats = &pb.CombatStats{Health: s.Health, MaxHealth: s.MaxHealth, Shield: s.Shield, MaxShield: s.MaxShield,
-			Power: s.Power, MaxPower: s.MaxPower}
+			Power: s.Power, MaxPower: s.MaxPower, Armour: s.Armour, MaxArmour: s.MaxArmour}
 	}
 	return want, unsure
+}
+
+func ammunitionIn(hold *pb.CargoUpdate) int64 {
+	for _, c := range hold.Cargo {
+		if c.Item == "ammunition" {
+			return c.Quantity
+		}
+	}
+	return 0
 }
 
 func oracleBand(v, m float64) pb.ConditionBand {
@@ -213,7 +241,7 @@ func numbersIn(m protoreflect.Message, f func(path string, v uint64)) {
 // approach, pass, fight, jam and scan, and checks every message to one client against
 // the oracle.
 func TestRecordedSessionTellsOnlyWhatSensorsShow(t *testing.T) {
-	const sessions = 8
+	const sessions = 16
 	recorded := make([]map[string]int, sessions)
 	t.Run("sessions", func(t *testing.T) {
 		for seed := range sessions {
@@ -234,6 +262,8 @@ func TestRecordedSessionTellsOnlyWhatSensorsShow(t *testing.T) {
 		"enter SENSOR_LEVEL_CONTACT", "update SENSOR_LEVEL_CONTACT", "update SENSOR_LEVEL_SILHOUETTE", "update SENSOR_LEVEL_IDENTIFIED",
 		"exact", "leave", "own hit", "hit by unseen", "destroyed", "warning, seen", "warning, unseen", "scan refused",
 		"scan SCAN_LEVEL_FAILED", "scan SCAN_LEVEL_SILHOUETTE", "scan SCAN_LEVEL_BASIC", "scan SCAN_LEVEL_FULL", "decoy scanned",
+		"access allowed", "access FITTING_PROBLEM_KIND_NO_STATION", "access FITTING_PROBLEM_KIND_IN_COMBAT",
+		"refit", "refit refused", "preview", "switched", "catalogue", "missed by unseen",
 	} {
 		if total[kind] == 0 {
 			t.Errorf("never happened: %s", kind)
@@ -255,12 +285,23 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 		farA  // two that fight far away
 		farB
 		escort
+		harbour // a station the recorded ship comes and goes at
 	)
-	engine := []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion"}
+	engine := []string{"gen_hydrogen_basic", "gen_hydrogen_basic", "shield_basic", "thruster_ion"}
 	fitted := func(more ...string) []string { return append(append([]string{}, engine...), more...) }
 	w := game.New()
+	missing := rng.IntN(2) == 0 // whether shots hit, for a while at a time
+	w.SetRNG(func() float64 {
+		if missing {
+			return 0.999
+		}
+		return 0
+	})
+	// The recorded ship has to survive everything, and always has the one sensor the
+	// oracle knows.
+	ownFitting := []string{"hydrogen_generator_common_h", "shield_generator_rare_h", "ion_thruster_common_b", "turret_basic", "sensor_basic"}
 	seeds := []game.Seed{
-		testShip(t, own, "cruiser", 0, 0, fitted("turret_basic", "sensor_basic")...),
+		testShip(t, own, "cruiser", 0, 0, ownFitting...),
 		testShip(t, visitor, "corvette", 12000, 500, fitted("turret_basic", "sensor_basic")...),
 		testShip(t, jammed, "skiff", -9000, 3000, fitted("turret_basic", "jammer_basic")...),
 		testShip(t, decoy, "skiff", 2500, -2500, fitted("jammer_decoy", "turret_basic")...),
@@ -269,6 +310,7 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 		testShip(t, ghost, "cruiser", 1500, 1500, fitted("turret_basic")...),
 		testShip(t, farA, "corvette", 90000, 0, fitted("turret_basic", "sensor_basic")...),
 		testShip(t, farB, "corvette", 91000, 0, fitted("turret_basic", "sensor_basic")...),
+		testShip(t, harbour, "station", 2550, 0, "gen_hydrogen_basic"),
 		testShip(t, escort, "corvette", 5000, 5000, fitted("turret_basic", "sensor_basic")...),
 	}
 	weak := int64(120)
@@ -277,6 +319,7 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 			seeds[i].Health = &weak // so that some do not live to see the end
 		}
 		if seeds[i].ID == ghost {
+			seeds[i].Cargo[0].Quantity = 100_000 // it never stops
 			seeds[i].Modules = append(seeds[i].Modules, game.Module{Key: "x", SlotKind: "external", Params: catalog.ModuleParams{Jammer: 1e6}})
 		}
 	}
@@ -305,6 +348,10 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 	var ownNumber, scanning uint64          // as told by the server
 	var scanDue time.Time
 	coverage := map[string]int{}
+	var access *pb.FittingAccess // as last told
+	ammunition := int64(-1)      // of the own ship, as last told
+	requests := uint32(0)        // number of the last fitting request
+	answered := map[uint32]bool{}
 
 	check := func(messages []*pb.ServerMessage) {
 		t.Helper()
@@ -328,7 +375,7 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 				}
 			})
 			raw, _ := proto.Marshal(m)
-			if strings.Contains(string(raw), "SECRET") && m.GetSelfInfo() == nil && m.GetScanResult() == nil {
+			if strings.Contains(string(raw), "SECRET") && m.GetSelfInfo() == nil && m.GetScanResult() == nil && m.GetFittingResult().GetInfo().GetName() != fmt.Sprintf("SECRET-%d", own) {
 				t.Fatalf("a name outside a scan: %v", m)
 			}
 
@@ -340,6 +387,53 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 				if m.SelfUpdate.ObjectId != ownNumber {
 					t.Fatalf("SelfUpdate for %d", m.SelfUpdate.ObjectId)
 				}
+			case *pb.ServerMessage_SelfInfo:
+				if m.SelfInfo.Name != fmt.Sprintf("SECRET-%d", own) {
+					t.Fatalf("SelfInfo of another ship: %v", m.SelfInfo)
+				}
+			case *pb.ServerMessage_CargoUpdate:
+				if n := ammunitionIn(m.CargoUpdate); n != ammunition {
+					if ammunition >= 0 {
+						o.fought = now // the own ship fired
+					}
+					ammunition = n
+				}
+			case *pb.ServerMessage_FittingAccess:
+				if access != nil && proto.Equal(access, m.FittingAccess) {
+					t.Fatalf("access repeated: %v", access)
+				}
+				access = m.FittingAccess
+				coverage[map[bool]string{true: "access allowed", false: "access " + access.Reason.String()}[access.Allowed]]++
+			case *pb.ServerMessage_FittingResult:
+				r := m.FittingResult
+				if r.RequestId == 0 || r.RequestId > requests || answered[r.RequestId] {
+					t.Fatalf("answer to no request: %v", r)
+				}
+				answered[r.RequestId] = true
+				if r.Info != nil && r.Info.Name != fmt.Sprintf("SECRET-%d", own) {
+					t.Fatalf("a result about another ship: %v", r)
+				}
+				for _, p := range r.Problems {
+					// It is answered before the events of the same step are reported.
+					if p.Kind == pb.FittingProblemKind_FITTING_PROBLEM_KIND_IN_COMBAT && (p.Amount <= 0 || p.Amount > 10) {
+						t.Fatalf("in combat for %v s", p.Amount)
+					}
+				}
+				switch {
+				case r.Preview && r.Applied:
+					t.Fatalf("a preview was applied")
+				case r.Preview:
+					coverage["preview"]++
+				case r.Applied:
+					coverage[map[bool]string{true: "refit", false: "switched"}[r.RequestId%2 == 0]]++
+				default:
+					coverage["refit refused"]++
+				}
+			case *pb.ServerMessage_ModuleCatalog:
+				if len(m.ModuleCatalog.Modules) != len(catalog.Modules) {
+					t.Fatalf("a catalogue with %d modules", len(m.ModuleCatalog.Modules))
+				}
+				coverage["catalogue"]++
 			case *pb.ServerMessage_ObjectEnter:
 				got := asUpdate(m.ObjectEnter)
 				if usedNumbers[got.ObjectId] {
@@ -384,6 +478,9 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 				}
 				if d.ObjectId == ownNumber && d.SourceId == 0 {
 					coverage["hit by unseen"]++
+				}
+				if d.SourceId == ownNumber || d.ObjectId == ownNumber {
+					o.fought = now
 				}
 				if d.SourceId == ownNumber {
 					coverage["own hit"]++
@@ -442,11 +539,16 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 				i := r.Info
 				if hidden := i.Name + i.TypeKey; want == pb.ScanLevel_SCAN_LEVEL_FAILED && (hidden != "" || i.Mass != 0) ||
 					want < pb.ScanLevel_SCAN_LEVEL_BASIC && (i.Name != "" || i.MaxSpeed != 0 || i.Scanner != 0 || r.Stats != nil) ||
-					want < pb.ScanLevel_SCAN_LEVEL_FULL && (i.Modules != nil || i.Weapons != nil || i.Cargo != nil || i.Slots != nil || i.SensorRange != 0 || i.CargoUsedVolume != 0) {
+					want < pb.ScanLevel_SCAN_LEVEL_FULL && (i.Modules != nil || i.Weapons != nil || i.Cargo != nil || i.Slots != nil || i.SensorRange != 0 || i.CargoUsedVolume != 0 || i.Armour != 0 || i.EnergyCapacity != 0) {
 					t.Fatalf("scan at %v shows too much: %v", want, r)
 				}
+				for _, m := range i.Modules {
+					if m.Enabled {
+						t.Fatalf("a scan tells what the owner switched on: %v", m)
+					}
+				}
 				if want >= pb.ScanLevel_SCAN_LEVEL_BASIC {
-					if r.Stats.GetHealth() != truth.Stats.Health || r.Stats.GetShield() != truth.Stats.Shield {
+					if r.Stats.GetHealth() != truth.Stats.Health || r.Stats.GetShield() != truth.Stats.Shield || r.Stats.GetArmour() != truth.Stats.Armour {
 						t.Fatalf("scan condition %v, want %+v", r.Stats, truth.Stats)
 					}
 					if id == decoy {
@@ -470,6 +572,10 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 				scanning = 0
 				coverage["scan "+want.String()]++
 			}
+		}
+
+		if want, unsure := o.access(now, station, harbour); !unsure && !proto.Equal(access, want) {
+			t.Fatalf("access %v, but from what the client knows it is %v (last fight %v ago)", access, want, now.Sub(o.fought))
 		}
 
 		// What the client knows now is exactly what it may know: nothing more, and
@@ -502,6 +608,7 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 		}
 	}
 	check(conn.take(t))
+	ghostShots := int64(math.MaxInt64) // what the ghost has left
 
 	anyContact := func() uint64 {
 		for n := range known { // random order
@@ -509,7 +616,28 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 		}
 		return 0
 	}
+	// refit asks for a new fitting: the old one, or one with other weapons and plates. No
+	// laser, since the check above learns of the own shots from the ammunition.
+	refit := func(preview bool) *pb.ApplyFitting {
+		requests += 2 - requests%2 // even: fittings, odd: switches
+		out := &pb.ApplyFitting{RequestId: requests, Preview: preview}
+		keys := ownFitting
+		if rng.IntN(2) == 0 {
+			keys = append(append([]string{}, ownFitting...), "armour_plates_rare_b", "battery_common_n", "cannon_advanced_n")
+			out.Stored = []*pb.StoredModule{{TypeKey: "missile_launcher_common_n", Quantity: 1}}
+		}
+		next := map[string]uint32{}
+		for _, key := range keys {
+			m, _ := catalog.ModuleByKey(key)
+			out.Modules = append(out.Modules, &pb.FittedModule{SlotKind: m.SlotKind, SlotIndex: next[m.SlotKind], TypeKey: key, Enabled: true})
+			next[m.SlotKind]++
+		}
+		return out
+	}
 	for i := range 6000 {
+		if i%400 == 0 {
+			missing = !missing
+		}
 		if i%150 == 0 {
 			for _, id := range []uint64{visitor, jammed, decoy, escort, bot} {
 				if rng.IntN(2) == 0 {
@@ -536,6 +664,17 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 			l.fire(anyContact())
 		case 4:
 			l.fire(visitor)
+		case 5:
+			l.fire(0)
+		case 6:
+			l.order(refit(false))
+		case 7:
+			l.requestPreview(refit(true))
+		case 8:
+			requests += 1 + requests%2
+			l.order(&pb.SwitchModule{RequestId: requests, SlotKind: "external", SlotIndex: 0, Enabled: rng.IntN(3) > 0})
+		case 9:
+			l.requestCatalog()
 		}
 		w.Tick(100 * time.Millisecond)
 		now = now.Add(100 * time.Millisecond)
@@ -544,6 +683,13 @@ func recordSession(t *testing.T, rng *rand.Rand) map[string]int {
 			t.Fatalf("step %d: alive=%v err=%v", i, alive, err)
 		}
 		check(conn.take(t))
+		hold, _, _ := w.CargoSince(ghost, 0)
+		if left := hold.Cargo[0].Quantity; left < ghostShots {
+			if missing {
+				coverage["missed by unseen"]++
+			}
+			ghostShots = left
+		}
 	}
 	return coverage
 }

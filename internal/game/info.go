@@ -26,6 +26,9 @@ type WeaponInfo struct {
 	Range    float64
 	Cooldown float64
 	AmmoItem string
+
+	Class         string
+	EnergyPerShot float64
 }
 
 // CargoInfo is one cargo stack, wire-ready.
@@ -35,10 +38,13 @@ type CargoInfo struct {
 	Quantity   int64
 	UnitMass   int64
 	UnitVolume int64
+	Category   string
+	Tier       catalog.Tier // of a spare module
 }
 
 // CargoHold is the content of an object's hold. UsedVolume may exceed
-// CapacityVolume: nothing enforces the capacity yet.
+// CapacityVolume: the capacity is enforced when something is added, but old data can be
+// overfull.
 type CargoHold struct {
 	Cargo          []CargoInfo
 	UsedVolume     int64
@@ -62,6 +68,8 @@ type ModuleInfo struct {
 	Mass      int64
 	Running   bool
 	Effects   []ModuleEffect
+	Tier      catalog.Tier
+	Enabled   bool // the owner's switch, and only told to the owner
 }
 
 // SlotInfo is a group of equal slots the hull offers, fitted or not.
@@ -95,6 +103,9 @@ type ObjectInfo struct {
 	CargoCapacityVolume int64
 
 	SensorRange float64 // where the ship detects a normal-sized one without a jammer
+
+	Armour         float64 // of the running plates, undamaged
+	EnergyCapacity float64
 }
 
 // info builds the COMPLETE attribute readout from the object's identity + derived
@@ -112,17 +123,21 @@ func (o *Object) info() ObjectInfo {
 		Scanner:         o.attrs.scanner,
 		Jammer:          o.attrs.jammer,
 		SensorRange:     detectionRange(o.attrs.scanner, 0, "N"),
+		Armour:          o.attrs.armour,
+		EnergyCapacity:  o.attrs.energyCapacity,
 	}
 	for _, wep := range o.attrs.weapons {
 		info.Weapons = append(info.Weapons, WeaponInfo{
 			Name: wep.name, Damage: wep.damage, Range: wep.weaponRange, Cooldown: wep.cooldown, AmmoItem: wep.ammoItem,
+			Class: wep.class, EnergyPerShot: wep.energyPerShot,
 		})
 	}
 	for i, m := range o.modules {
 		info.Modules = append(info.Modules, ModuleInfo{
 			Key: m.Key, Name: m.Name, SlotKind: m.SlotKind, SlotIndex: m.SlotIndex,
 			SizeClass: m.SizeClass, Mass: m.Mass,
-			Running: o.attrs.moduleRunning[i], Effects: moduleEffects(m.Params),
+			Running: o.attrs.moduleRunning[i], Effects: ModuleEffects(m.Params),
+			Tier: m.Tier, Enabled: !m.Off,
 		})
 	}
 	sort.SliceStable(info.Modules, func(i, j int) bool {
@@ -145,22 +160,22 @@ func (o *Object) info() ObjectInfo {
 // hold builds the readout of the object's cargo. A used-up stack stays in o.cargo
 // with quantity 0, but it is nothing the hold contains. Caller holds w.mu.
 func (o *Object) hold() CargoHold {
-	h := CargoHold{CapacityVolume: o.cargoCapacity}
+	h := CargoHold{CapacityVolume: o.capacity(), UsedVolume: o.usedVolume()}
 	for _, c := range o.cargo {
 		if c.Quantity <= 0 {
 			continue
 		}
 		h.Cargo = append(h.Cargo, CargoInfo{
 			Item: c.Item, Name: c.Name, Quantity: c.Quantity, UnitMass: c.UnitMass, UnitVolume: c.UnitVolume,
+			Category: c.Category, Tier: c.Tier,
 		})
-		h.UsedVolume += c.UnitVolume * c.Quantity
 	}
 	return h
 }
 
-// moduleEffects lists the non-zero parameters of a module that mean something to a
+// ModuleEffects lists the non-zero parameters of a module that mean something to a
 // player, under the keys documented in info.proto.
-func moduleEffects(p catalog.ModuleParams) []ModuleEffect {
+func ModuleEffects(p catalog.ModuleParams) []ModuleEffect {
 	var out []ModuleEffect
 	for _, e := range []ModuleEffect{
 		{"power_output", p.PowerOutput},
@@ -174,6 +189,11 @@ func moduleEffects(p catalog.ModuleParams) []ModuleEffect {
 		{"damage", p.Damage},
 		{"range", p.Range},
 		{"cooldown", p.Cooldown},
+		{"energy_per_shot", p.EnergyPerShot},
+		{"armour", p.Armour},
+		{"energy_capacity", p.EnergyCapacity},
+		{"cargo_volume", float64(p.CargoVolume)},
+		{"scan_reach", p.ScanReach},
 	} {
 		if e.Value != 0 {
 			out = append(out, e)
@@ -272,7 +292,7 @@ func (w *World) Scan(observerID, targetID uint64) ScanReport {
 	report := ScanReport{Level: observer.scans(target)}
 	if report.Level < ScanBasic {
 		report.Info = gateInfo(target.info(), report.Level)
-		return report
+		return report // nothing in it that a decoy lies about
 	}
 	shown := target
 	if target.fools(observer) {
@@ -280,6 +300,9 @@ func (w *World) Scan(observerID, targetID uint64) ScanReport {
 		target.lastLie = lie{name: shown.name, details: detailsKey(shown.cargo, shown.modules)}
 	}
 	report.Info = gateInfo(shown.info(), report.Level)
+	for i := range report.Info.Modules {
+		report.Info.Modules[i].Enabled = false // from outside only Running shows
+	}
 	report.Stats = target.combatStats()
 	return report
 }

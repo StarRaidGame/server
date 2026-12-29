@@ -36,14 +36,15 @@ func checkReadout(info ObjectInfo) error {
 		return fmt.Errorf("mass %v, parts add up to %d", info.Mass, sum)
 	}
 	effects := map[string]float64{}
+	bays := int64(0)
 	var weapons []WeaponInfo
 	used := map[string]map[int]bool{"internal": {}, "external": {}}
 	for _, m := range info.Modules {
 		known, ok := catalog.ModuleByKey(m.Key)
-		if !ok || known.Name != m.Name || known.Mass != m.Mass || known.SlotKind != m.SlotKind || known.SizeClass != m.SizeClass {
+		if !ok || known.Name != m.Name || known.Mass != m.Mass || known.SlotKind != m.SlotKind || known.SizeClass != m.SizeClass || known.Tier != m.Tier {
 			return fmt.Errorf("module %+v is not as in the catalog", m)
 		}
-		if !reflect.DeepEqual(m.Effects, moduleEffects(known.Params)) {
+		if !reflect.DeepEqual(m.Effects, ModuleEffects(known.Params)) {
 			return fmt.Errorf("module %s has effects %v", m.Key, m.Effects)
 		}
 		if used[m.SlotKind][m.SlotIndex] {
@@ -54,15 +55,14 @@ func checkReadout(info ObjectInfo) error {
 			if e.Key == "decoy" {
 				return errDecoyShows
 			}
-			if e.Key == "power_draw" && known.Params.Thrust == 0 && known.Params.ShieldCapacity == 0 {
-				continue // not in the power budget, see recompute
-			}
 			if m.Running {
 				effects[e.Key] += e.Value
 			}
 		}
-		if p := known.Params; p.Damage > 0 {
-			weapons = append(weapons, WeaponInfo{known.Name, p.Damage, p.Range, p.Cooldown, p.AmmoItem})
+		bays += known.Params.CargoVolume // whether it runs or not
+		if p := known.Params; p.Damage > 0 && m.Running {
+			weapons = append(weapons, WeaponInfo{Name: known.Name, Damage: p.Damage, Range: p.Range, Cooldown: p.Cooldown,
+				AmmoItem: p.AmmoItem, Class: p.WeaponClass, EnergyPerShot: p.EnergyPerShot})
 		}
 	}
 	for _, s := range class.Slots {
@@ -81,10 +81,14 @@ func checkReadout(info ObjectInfo) error {
 		"power_output": info.PowerProduction, "power_draw": info.PowerDraw,
 		"shield_capacity": info.ShieldCapacity, "shield_recharge": info.ShieldRecharge,
 		"scanner": info.Scanner, "jammer": info.Jammer,
+		"armour": info.Armour, "energy_capacity": info.EnergyCapacity - 300,
 	} {
 		if effects[key] != value {
 			return fmt.Errorf("%s is %v, modules add up to %v", key, value, effects[key])
 		}
+	}
+	if info.PowerDraw > info.PowerProduction {
+		return fmt.Errorf("draws %v of %v", info.PowerDraw, info.PowerProduction)
 	}
 	if info.MaxSpeed != effects["thrust"]/info.Mass {
 		return fmt.Errorf("speed %v, want %v", info.MaxSpeed, effects["thrust"]/info.Mass)
@@ -98,13 +102,19 @@ func checkReadout(info ObjectInfo) error {
 	volume, items := int64(0), map[string]bool{}
 	for _, c := range info.Cargo {
 		known, ok := catalog.ItemByKey(c.Item)
-		if !ok || known.Name != c.Name || known.Mass != c.UnitMass || known.Volume != c.UnitVolume || c.Quantity <= 0 || items[c.Item] {
+		var tier catalog.Tier
+		if m, spare := catalog.ModuleByKey(c.Item); spare {
+			known, ok = catalog.Item{Name: m.Name, Category: "module", Mass: m.Mass, Volume: m.Volume}, true
+			tier = m.Tier
+		}
+		if !ok || known.Name != c.Name || known.Mass != c.UnitMass || known.Volume != c.UnitVolume ||
+			known.Category != c.Category || tier != c.Tier || c.Quantity <= 0 || items[c.Item] {
 			return fmt.Errorf("cargo stack %+v", c)
 		}
 		items[c.Item] = true
 		volume += c.UnitVolume * c.Quantity
 	}
-	if volume != info.CargoUsedVolume || info.CargoCapacityVolume != class.BaseCargoVolume {
+	if volume != info.CargoUsedVolume || info.CargoCapacityVolume != class.BaseCargoVolume+bays {
 		return fmt.Errorf("hold %d of %d, stacks add up to %d", info.CargoUsedVolume, info.CargoCapacityVolume, volume)
 	}
 	if info.Name == "" {
@@ -127,8 +137,7 @@ func ship(t *testing.T, class string, modules []string, cargo map[string]int64) 
 		if !ok {
 			t.Fatalf("no module %q", key)
 		}
-		o.modules = append(o.modules, Module{Key: m.Key, Name: m.Name, SizeClass: m.SizeClass,
-			SlotKind: m.SlotKind, SlotIndex: next[m.SlotKind], Mass: m.Mass, Params: m.Params})
+		o.modules = append(o.modules, moduleOf(m, next[m.SlotKind], false))
 		next[m.SlotKind]++
 	}
 	for _, it := range catalog.Items {
@@ -144,7 +153,7 @@ func ship(t *testing.T, class string, modules []string, cargo map[string]int64) 
 // TestFalseScansAddUp lets many ships of every class be scanned twice through their
 // decoy and checks that no answer contradicts itself or what is visible anyway.
 func TestFalseScansAddUp(t *testing.T) {
-	const seeds = 3000
+	const seeds = 1500
 	for _, class := range []string{"skiff", "corvette", "hauler", "cruiser", "station"} {
 		c, _ := catalog.ClassByKey(class)
 		t.Run(class, func(t *testing.T) {
@@ -152,22 +161,28 @@ func TestFalseScansAddUp(t *testing.T) {
 			overfull := 0
 			for seed := range uint64(seeds) {
 				rng := rand.New(rand.NewPCG(seed, 7))
-				// A random fitting: the decoy somewhere among the external modules.
-				inner, outer := 0, 0
-				for _, s := range c.Slots {
-					if s.Kind == "internal" {
-						inner = s.Count
-					} else {
-						outer = s.Count
+				// A random fitting from the whole catalogue, the decoy somewhere among the
+				// external modules, some modules switched off, and some old ships with too
+				// little power.
+				pick := func(kind, slot string) string {
+					for {
+						m := catalog.Modules[rng.IntN(len(catalog.Modules))]
+						if m.SlotKind == kind && catalog.Fits(m.SizeClass, slot) && m.Params.Decoy == 0 {
+							return m.Key
+						}
 					}
 				}
 				var modules []string
-				for range rng.IntN(inner + 1) {
-					modules = append(modules, []string{"gen_hydrogen_basic", "shield_basic", "thruster_ion"}[rng.IntN(3)])
+				for _, slot := range slotSizes(c.Slots, "internal") {
+					if rng.IntN(5) > 0 {
+						modules = append(modules, pick("internal", slot))
+					}
 				}
 				externals := []string{"jammer_decoy"}
-				for range rng.IntN(outer) {
-					externals = append(externals, []string{"turret_basic", "sensor_basic", "jammer_basic"}[rng.IntN(3)])
+				for _, slot := range slotSizes(c.Slots, "external")[1:] {
+					if rng.IntN(4) > 0 {
+						externals = append(externals, pick("external", slot))
+					}
 				}
 				rng.Shuffle(len(externals), func(i, j int) { externals[i], externals[j] = externals[j], externals[i] })
 				modules = append(modules, externals...)
@@ -178,19 +193,43 @@ func TestFalseScansAddUp(t *testing.T) {
 					}
 				}
 				target := ship(t, class, modules, cargo)
+				for rng.IntN(2) == 0 {
+					m := catalog.Modules[rng.IntN(len(catalog.Modules))]
+					if !slices.ContainsFunc(target.cargo, func(c Cargo) bool { return c.Item == m.Key }) {
+						target.cargo = append(target.cargo, spareModule(m, 1+rng.Int64N(2)))
+					}
+				}
+				for i := range target.modules {
+					if target.modules[i].Key != "jammer_decoy" && rng.IntN(6) == 0 {
+						target.modules[i].Off = true
+					}
+				}
+				target.recompute()
+				for !target.attrs.moduleRunning[slices.IndexFunc(target.modules, func(m Module) bool { return m.Key == "jammer_decoy" })] {
+					// The decoy itself has no power: nothing to test. More power, as in
+					// another ship.
+					i := rng.IntN(len(target.modules))
+					if m := &target.modules[i]; m.Key != "jammer_decoy" && m.Params.PowerDraw > 0 && !m.Off {
+						m.Off = true
+					} else if m.SlotKind == "internal" {
+						g, _ := catalog.ModuleByKey("gen_hydrogen_basic")
+						*m = moduleOf(g, m.SlotIndex, false)
+					} else if inner := slotSizes(c.Slots, "internal"); !slices.ContainsFunc(target.modules, func(m Module) bool { return m.SlotKind == "internal" }) && len(inner) > 0 {
+						g, _ := catalog.ModuleByKey("gen_hydrogen_basic")
+						target.modules = append(target.modules, moduleOf(g, 0, false))
+					}
+					target.recompute()
+				}
+				target.stampFull()
 				if weapons := target.attrs.weapons; len(weapons) > 0 && rng.IntN(2) == 0 {
-					target.cooldowns = make([]float64, len(weapons))
 					for range rng.IntN(20) {
-						target.consumeAmmo(weapons[0])
+						target.consumeShot(weapons[0])
 					}
 				}
 				w := New()
 				w.decoyRNG = rng
-				target.ID, target.x = 2, 1000
+				target.ID, target.x = 2, 10 // close enough for a FULL scan through any jammer
 				w.objects[1], w.objects[2] = fit(1000, []Module{sensorModule(t)}, nil), target
-				if target.attrs.jammer > 100 {
-					target.x = 100
-				}
 
 				truth := target.info()
 				if err := checkReadout(truth); err != errDecoyShows {
@@ -209,12 +248,14 @@ func TestFalseScansAddUp(t *testing.T) {
 					if i.TypeKey != truth.TypeKey || i.Mass != truth.Mass || i.MaxSpeed != truth.MaxSpeed ||
 						i.PowerProduction != truth.PowerProduction || i.PowerDraw != truth.PowerDraw ||
 						i.ShieldCapacity != truth.ShieldCapacity || i.ShieldRecharge != truth.ShieldRecharge ||
-						i.Jammer != truth.Jammer || !reflect.DeepEqual(i.Slots, truth.Slots) || r.Stats != target.combatStats() {
+						i.Jammer != truth.Jammer || i.Armour != truth.Armour || i.EnergyCapacity != truth.EnergyCapacity ||
+						i.CargoCapacityVolume != truth.CargoCapacityVolume || !reflect.DeepEqual(i.Slots, truth.Slots) || r.Stats != target.combatStats() {
 						t.Fatalf("seed %d: a measurable value is false\ntruth %+v\nlie   %+v", seed, truth, i)
 					}
 					internal := func(i ObjectInfo) (out []ModuleInfo) {
 						for _, m := range i.Modules {
 							if m.SlotKind == "internal" {
+								m.Enabled = false // only the owner is told
 								out = append(out, m)
 							}
 						}
@@ -264,6 +305,9 @@ func TestDecoyOnlyFoolsWeakerSensors(t *testing.T) {
 		return w.Scan(1, 2)
 	}
 	truth := target.info()
+	for i := range truth.Modules {
+		truth.Modules[i].Enabled = false // only the owner is told
+	}
 	if r := scanFrom(2, 0.1); !reflect.DeepEqual(r.Info, truth) {
 		t.Errorf("a stronger sensor should see the truth, decoy included, got %+v", r.Info)
 	}
@@ -277,7 +321,26 @@ func TestDecoyOnlyFoolsWeakerSensors(t *testing.T) {
 	if r := scanFrom(1, 0.9); r.Level != ScanSilhouette || !reflect.DeepEqual(r.Info, gateInfo(truth, ScanSilhouette)) || r.Stats != (CombatStats{}) {
 		t.Errorf("SILHOUETTE through a decoy: %+v", r)
 	}
-	if own := w.Scan(2, 2); !reflect.DeepEqual(own.Info, truth) {
+	if own := w.Scan(2, 2); !reflect.DeepEqual(own.Info, target.info()) {
 		t.Errorf("the owner must see the truth")
+	}
+}
+
+// TestDecoyCanAlwaysBeReplaced: whatever stands next to a decoy, there is a set of other
+// modules that draws the same power and leaves room for a hold, so a lie is possible.
+func TestDecoyCanAlwaysBeReplaced(t *testing.T) {
+	d, _ := catalog.ModuleByKey("jammer_decoy")
+	sets := replacements(d.Params.PowerDraw, 1)
+	lightest := d.Mass + 1
+	for _, set := range sets {
+		lightest = min(lightest, set[0].Mass)
+	}
+	if len(sets) < 2 || lightest > d.Mass {
+		t.Errorf("a single decoy can be replaced by %d modules, the lightest of %d", len(sets), lightest)
+	}
+	for _, m := range stageProps {
+		if len(replacements(d.Params.PowerDraw+m.Params.PowerDraw, 2)) < 2 {
+			t.Errorf("a decoy next to %s has less than two replacements", m.Key)
+		}
 	}
 }

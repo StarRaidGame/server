@@ -211,6 +211,10 @@ func TestNeighbourBeacons(t *testing.T) {
 		t.Fatalf("want CargoUpdate")
 	}
 
+	if a := readServer(t, conn).GetFittingAccess(); a == nil || a.Allowed || a.Reason != pb.FittingProblemKind_FITTING_PROBLEM_KIND_NO_STATION {
+		t.Fatalf("want FittingAccess, refused for want of a station, got %v", a)
+	}
+
 	// One ObjectEnter per pre-loaded neighbour (order not guaranteed); each
 	// beacon carries the object's class key for client sprite selection.
 	seen := map[string]uint64{}
@@ -281,6 +285,9 @@ func TestMovement(t *testing.T) {
 	if readServer(t, conn).GetCargoUpdate() == nil {
 		t.Fatalf("want CargoUpdate after SelfInfo")
 	}
+	if readServer(t, conn).GetFittingAccess() == nil {
+		t.Fatalf("want FittingAccess after CargoUpdate")
+	}
 
 	// Move far along +x so it keeps moving; updates should advance X, hold Y=0.
 	sendMove(t, conn, 1_000_000, 0)
@@ -345,9 +352,11 @@ func waitForCount(t *testing.T, w *game.World, want int) {
 func TestFireWeaponDamagesAndDestroys(t *testing.T) {
 	w := game.New()
 	w.SetRNG(func() float64 { return 0 }) // deterministic: every shot hits
-	// A soft, weaponless target near the origin: base mass 0 → ~100 hull, 0 shield,
-	// so the dev skiff's turret destroys it in a couple of shots.
-	w.Load([]game.Seed{{ID: 1, X: 100, Y: 0, TypeKey: "asteroid"}})
+	w.SetSpawnLoadout(0)                  // with a cannon
+	// A soft, weaponless target near the origin that the skiff destroys in a couple of
+	// shots.
+	health := int64(150)
+	w.Load([]game.Seed{{ID: 1, X: 100, Y: 0, TypeKey: "asteroid", Health: &health}})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

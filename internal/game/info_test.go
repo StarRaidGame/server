@@ -3,20 +3,17 @@ package game
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/xuedi/starraid-server/internal/catalog"
 )
 
-// sensorModule returns a game Module for the catalog sensor.
+// sensorModule returns an unpowered sensor.
 func sensorModule(t *testing.T) Module {
 	t.Helper()
-	m, ok := catalog.ModuleByKey("sensor_basic")
-	if !ok {
-		t.Fatalf("catalog missing sensor_basic")
-	}
-	return Module{Mass: m.Mass, Params: m.Params}
+	return unpowered(t, "sensor_basic")
 }
 
 // TestInfoReflectsAttrsAndFitting checks Info(id) surfaces the derived attributes,
@@ -41,7 +38,7 @@ func TestInfoReflectsAttrsAndFitting(t *testing.T) {
 	if len(info.Weapons) != 1 {
 		t.Fatalf("weapons: want 1, got %d", len(info.Weapons))
 	}
-	if info.Weapons[0].Damage != 50 || info.Weapons[0].AmmoItem != "ammunition" {
+	if info.Weapons[0].Damage != 60 || info.Weapons[0].Class != catalog.Cannon || info.Weapons[0].AmmoItem != "ammunition" {
 		t.Fatalf("weapon spec: got %+v", info.Weapons[0])
 	}
 	if len(info.Cargo) != 1 || info.Cargo[0].Item != "ammunition" || info.Cargo[0].Quantity != 200 {
@@ -131,34 +128,55 @@ func moduleKeys(info ObjectInfo) []string {
 // the catalog, with the slots numbered per kind.
 func TestDevSpawnInfo(t *testing.T) {
 	w := New()
+	w.SetSpawnLoadout(0)
 	info, _, ok := w.InfoSince(w.SpawnFor().ID, 0)
 	if !ok {
 		t.Fatalf("no info for a dev spawn")
 	}
 	want := []string{
-		"internal 0 gen_hydrogen_basic", "internal 1 shield_basic", "internal 2 thruster_ion",
+		"internal 0 gen_hydrogen_basic", "internal 1 shield_basic", "internal 2 thruster_ion", "internal 3 armour_plates_common_n",
 		"external 0 turret_basic", "external 1 sensor_basic",
 	}
 	if got := moduleKeys(info); !reflect.DeepEqual(got, want) {
 		t.Fatalf("modules:\nwant %v\ngot  %v", want, got)
 	}
 	for _, m := range info.Modules {
-		if !m.Running || m.Name == "" || m.SizeClass != "N" || m.Mass <= 0 || len(m.Effects) == 0 {
+		if !m.Running || !m.Enabled || m.Name == "" || m.Tier != catalog.TierCommon || m.SizeClass != "N" || m.Mass <= 0 || len(m.Effects) == 0 {
 			t.Fatalf("incomplete module: %+v", m)
 		}
 	}
-	wantShield := []ModuleEffect{{"power_draw", 30}, {"shield_capacity", 500}, {"shield_recharge", 20}}
-	if got := info.Modules[1].Effects; !reflect.DeepEqual(got, wantShield) {
-		t.Fatalf("shield effects: want %v, got %v", wantShield, got)
-	}
-	if want := []SlotInfo{{"internal", "N", 3}, {"external", "N", 2}}; !reflect.DeepEqual(info.Slots, want) {
+	if want := []SlotInfo{{"internal", "N", 4}, {"external", "N", 2}}; !reflect.DeepEqual(info.Slots, want) {
 		t.Fatalf("slots: want %v, got %v", want, info.Slots)
 	}
-	if info.CargoUsedVolume != devSpawnAmmoQty || info.CargoCapacityVolume != 50 {
-		t.Fatalf("hold: want %d of 50, got %d of %d", devSpawnAmmoQty, info.CargoUsedVolume, info.CargoCapacityVolume)
+	if info.CargoCapacityVolume != 300 || info.CargoUsedVolume <= 0 || info.Armour != 500 || info.EnergyCapacity != builtinEnergy {
+		t.Fatalf("got %+v", info)
 	}
-	if info.Weapons[0].Name != "Basic Turret" || info.Cargo[0].Name != "Ammunition" {
-		t.Fatalf("names: got weapon %q cargo %q", info.Weapons[0].Name, info.Cargo[0].Name)
+	if info.Weapons[0].Name != "Cannon" || !slices.ContainsFunc(info.Cargo, func(c CargoInfo) bool {
+		return c.Name == "Ammunition" && c.Category == "ammunition"
+	}) {
+		t.Fatalf("names: got weapon %q cargo %+v", info.Weapons[0].Name, info.Cargo)
+	}
+}
+
+// TestLoadoutsAreValid: whatever a bot gets, a player could have fitted it.
+func TestLoadoutsAreValid(t *testing.T) {
+	for i, l := range devLoadouts {
+		for range 50 {
+			o := newDevObject(1, l)
+			if len(o.modules) != len(l.modules) || len(o.cargo) != len(l.cargo) {
+				t.Fatalf("loadout %d: unknown keys: %+v", i, o)
+			}
+			var wanted []WantedModule
+			for _, m := range o.modules {
+				wanted = append(wanted, WantedModule{m.SlotKind, uint32(m.SlotIndex), m.Key, m.Off})
+			}
+			if _, problems := o.checkFitting(wanted, nil); len(problems) > 0 || o.usedVolume() > o.capacity() {
+				t.Fatalf("loadout %d: %+v, hold %d of %d", i, problems, o.usedVolume(), o.capacity())
+			}
+			if o.attrs.maxSpeed <= 0 || len(o.attrs.weapons) == 0 || o.attrs.scanner <= 0 {
+				t.Fatalf("loadout %d cannot move, fight or see", i)
+			}
+		}
 	}
 }
 
@@ -176,30 +194,41 @@ func TestModulesSortedBySlot(t *testing.T) {
 	}
 }
 
-// TestStarvedModulesNotRunning checks the readout repeats the overdraw cutoff: the
-// thruster goes first, then the shield, and nothing else is ever cut.
-func TestStarvedModulesNotRunning(t *testing.T) {
+// TestPowerCutOrder: with too little power, whole groups are shut down in the order
+// weapons, jammers, sensors, thrusters, shields, and the readout says so.
+func TestPowerCutOrder(t *testing.T) {
+	// Draws: shield 1, thruster 2, sensors 4+8, jammer and decoy 16+32, weapon 64.
+	order := []string{"mount", "shield", "thruster", "sensor", "scanner", "jammer", "decoy", "weapon"}
 	for _, tc := range []struct {
-		output           float64
-		thruster, shield bool
-	}{{100, true, true}, {50, false, true}, {10, false, false}} {
+		output float64
+		on     int // how many of order run
+	}{{127, 8}, {126, 7}, {63, 7}, {62, 5}, {15, 5}, {14, 3}, {3, 3}, {2, 2}, {1, 2}, {0, 1}} {
 		o := fit(1000, []Module{
 			{Key: "generator", Params: catalog.ModuleParams{PowerOutput: tc.output}},
-			{Key: "shield", Params: catalog.ModuleParams{ShieldCapacity: 500, PowerDraw: 30}},
-			{Key: "thruster", Params: catalog.ModuleParams{Thrust: 250000, PowerDraw: 40}},
-			{Key: "sensor", Params: catalog.ModuleParams{Scanner: 100, PowerDraw: 15}},
+			{Key: "weapon", Params: catalog.ModuleParams{Damage: 5, PowerDraw: 64}},
+			{Key: "jammer", Params: catalog.ModuleParams{Jammer: 5, PowerDraw: 16}},
+			{Key: "decoy", Params: catalog.ModuleParams{Decoy: 5, PowerDraw: 32}},
+			{Key: "sensor", Params: catalog.ModuleParams{Scanner: 5, PowerDraw: 4}},
+			{Key: "scanner", Params: catalog.ModuleParams{ScanReach: 1.5, PowerDraw: 8}},
+			{Key: "thruster", Params: catalog.ModuleParams{Thrust: 1000, PowerDraw: 2}},
+			{Key: "shield", Params: catalog.ModuleParams{ShieldCapacity: 5, RechargeRate: 1, PowerDraw: 1}},
 			{Key: "mount"},
 		}, nil)
-		want := map[string]bool{
-			"generator": true, "shield": tc.shield, "thruster": tc.thruster, "sensor": true, "mount": true,
-		}
-		for _, m := range o.info().Modules {
-			if m.Running != want[m.Key] {
-				t.Errorf("output %v, %s: want running=%v, got %v", tc.output, m.Key, want[m.Key], m.Running)
+		draw := 0.0
+		for i, m := range o.info().Modules {
+			rank := slices.Index(order, m.Key)
+			if m.Running != (rank < tc.on) {
+				t.Errorf("output %v, %s: running=%v", tc.output, m.Key, m.Running)
+			}
+			if m.Running {
+				draw += o.modules[i].Params.PowerDraw
 			}
 		}
-		if o.attrs.thrusterActive != tc.thruster || o.attrs.shieldActive != tc.shield {
-			t.Errorf("output %v: readout disagrees with the derived attributes", tc.output)
+		a := o.attrs
+		if a.powerDraw != draw || draw > tc.output ||
+			(len(a.weapons) > 0) != (tc.on > 7) || (a.jammer > 0) != (tc.on > 5) || (a.decoy > 0) != (tc.on > 5) ||
+			(a.scanner > 0) != (tc.on > 3) || (a.scanReach > 1) != (tc.on > 3) || (a.maxSpeed > 0) != (tc.on > 2) || (a.shieldCapacity > 0) != (tc.on > 1) {
+			t.Errorf("output %v: attributes %+v", tc.output, a)
 		}
 	}
 }
@@ -223,6 +252,8 @@ var infoRevealLevel = map[string]ScanLevel{
 	"CargoUsedVolume":     ScanFull,
 	"CargoCapacityVolume": ScanFull,
 	"SensorRange":         ScanFull,
+	"Armour":              ScanFull,
+	"EnergyCapacity":      ScanFull,
 }
 
 // TestGateInfoDecidesEveryField fills every field of ObjectInfo and checks each

@@ -33,6 +33,9 @@ type live struct {
 	// latest counts, so a flood of requests costs one start per step.
 	mu        sync.Mutex
 	requested *uint64
+
+	fittingRequests
+	access *game.FittingAccess // as last sent, nil before the first
 }
 
 // maxStepGap is the longest time between two steps over which contacts are still the
@@ -51,6 +54,8 @@ func newLive(conn net.Conn, world World, st game.ObjectState) *live {
 		conn: conn, world: world, objID: st.ID, self: st,
 		contacts: newContacts(st.ID),
 		cursor:   world.EventSeq(), // only what happens from now on
+
+		fittingRequests: newFittingRequests(),
 	}
 }
 
@@ -60,12 +65,20 @@ func (l *live) begin(now time.Time) error {
 	number := l.contacts.ownNumber
 	if err := l.send(
 		&pb.SelfAssign{ObjectId: number, Position: pos, TypeKey: l.self.TypeKey, Stats: pbStats(l.self.Stats)},
-		&pb.SelfUpdate{ObjectId: number, Position: pos, Stats: pbStats(l.self.Stats)},
+		l.selfUpdate(),
 	); err != nil {
 		return err
 	}
 	_, err := l.step(now)
 	return err
+}
+
+// selfUpdate is the state of the own object as a message.
+func (l *live) selfUpdate() *pb.SelfUpdate {
+	return &pb.SelfUpdate{
+		ObjectId: l.contacts.ownNumber, Position: &pb.Vec2{X: l.self.X, Y: l.self.Y},
+		Stats: pbStats(l.self.Stats), Energy: l.self.Energy, MaxEnergy: l.self.MaxEnergy,
+	}
 }
 
 // step brings the client up to date with the world. alive is false once the own
@@ -80,19 +93,28 @@ func (l *live) step(now time.Time) (alive bool, err error) {
 	}
 	l.stepped = now
 
+	// Orders come first, so that everything below already shows their effect.
+	if err := l.answerFitting(now); err != nil {
+		return true, err
+	}
+
 	obs := l.world.Observe(l.objID, l.contacts.levels(), l.tracked, l.cursor)
 	l.cursor = obs.Cursor
 	if obs.Alive {
 		if obs.Self != l.self {
 			l.self = obs.Self
-			if err := l.send(&pb.SelfUpdate{
-				ObjectId: l.contacts.ownNumber, Position: &pb.Vec2{X: obs.Self.X, Y: obs.Self.Y}, Stats: pbStats(obs.Self.Stats),
-			}); err != nil {
+			if err := l.send(l.selfUpdate()); err != nil {
 				return true, err
 			}
 		}
 		if err := l.own.sync(l.conn, l.world, l.objID, now); err != nil {
 			return true, err
+		}
+		if l.access == nil || *l.access != obs.Access {
+			l.access = &obs.Access
+			if err := l.send(&pb.FittingAccess{Allowed: obs.Access.Allowed, Reason: pb.FittingProblemKind(obs.Access.Reason)}); err != nil {
+				return true, err
+			}
 		}
 	}
 

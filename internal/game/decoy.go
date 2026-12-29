@@ -1,6 +1,7 @@
 package game
 
 import (
+	"cmp"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -43,8 +44,10 @@ func (o *Object) fools(observer *Object) bool {
 const decoyAttempts = 40
 
 // falseSelf makes up another fitting and hold for o and returns it as an object. Mass,
-// speed, power, shield and jammer stay true, because they can be measured from
-// outside; so everything that causes them stays, too.
+// speed, power, shield, armour and jammer stay true, because they can be measured from
+// outside; so everything that causes them stays, too. That is every internal module, and
+// solar panels and jammers outside. The other external modules are replaced by a set that
+// draws the same power.
 func (o *Object) falseSelf(rng *rand.Rand) *Object {
 	name := shipNames[rng.IntN(len(shipNames))]
 	for name == o.name || name == o.lastLie.name {
@@ -52,55 +55,64 @@ func (o *Object) falseSelf(rng *rand.Rand) *Object {
 	}
 
 	// Divide the real fitting into what stays and what is replaced.
-	var inner, outer []Module // internal, external
-	for _, m := range o.modules {
+	var stays []Module
+	var draw float64                        // of the replaced modules that run
+	loose := o.attrs.totalMass - o.baseMass // mass of what is made up: replaced modules and hold
+	idle, taken := 0, 0                     // replaced modules that do not run; external slots that stay
+	for i, m := range o.modules {
 		switch {
-		case m.Params.Decoy > 0:
 		case m.SlotKind != "external":
-			inner = append(inner, m)
+			stays = append(stays, m)
+			loose -= m.Mass
 		case measurable(m.Params):
-			outer = append(outer, m)
+			stays = append(stays, m)
+			loose -= m.Mass
+			taken++
+		case o.attrs.moduleRunning[i]:
+			draw += m.Params.PowerDraw
+		default:
+			idle++
 		}
 	}
-	var choices []catalog.Module
-	for _, m := range catalog.Modules {
-		if m.SlotKind == "external" && !measurable(m.Params) && m.Params.Decoy == 0 {
-			choices = append(choices, m)
+	slots := slotSizes(o.slots, "external")
+	room := max(len(slots)-taken, 0)
+	sets := slices.DeleteFunc(replacements(draw, room), func(set []catalog.Module) bool {
+		mass := int64(0)
+		for _, m := range set {
+			mass += m.Mass
 		}
-	}
-	slots := externalSlots(o.slots)
+		return mass > loose
+	})
 
-	// The hold must not be fuller than believable. Real ones can be overfull.
-	maxVolume := max(o.cargoCapacity, o.hold().UsedVolume)
-
-	build := func(added int, fill func(mass int64, armed bool) ([]Cargo, bool)) (*Object, bool) {
-		fitting := slices.Clone(outer)
-		for range added {
-			m := choices[rng.IntN(len(choices))]
-			fitting = append(fitting, Module{Key: m.Key, Name: m.Name, SizeClass: m.SizeClass, SlotKind: m.SlotKind, Mass: m.Mass, Params: m.Params})
+	// build assembles a lie. fill makes up a hold of the given mass.
+	build := func(added []catalog.Module, off int, fill func(mass int64, ammo []string) ([]Cargo, bool)) (*Object, bool) {
+		fake := &Object{name: name, typeKey: o.typeKey, baseMass: o.baseMass, slots: o.slots, cargoCapacity: o.cargoCapacity}
+		var outer []Module
+		for _, m := range stays {
+			if m.SlotKind == "external" {
+				outer = append(outer, m)
+			} else {
+				fake.modules = append(fake.modules, m)
+			}
 		}
-		rng.Shuffle(len(fitting), func(i, j int) { fitting[i], fitting[j] = fitting[j], fitting[i] })
-		armed := false
-		for i := range fitting {
-			// Numbered without a gap, like real fittings: a free slot in the middle
-			// would show where the decoy is.
-			fitting[i].SlotIndex = i
-			if i < len(slots) && !fits(fitting[i].SizeClass, slots[i]) {
+		var ammo []string
+		for i, m := range added {
+			outer = append(outer, moduleOf(m, 0, i >= len(added)-off))
+			if item := m.Params.AmmoItem; item != "" && !slices.Contains(ammo, item) {
+				ammo = append(ammo, item)
+			}
+		}
+		rng.Shuffle(len(outer), func(i, j int) { outer[i], outer[j] = outer[j], outer[i] })
+		for i := range outer {
+			// Numbered without a gap: a free slot in the middle could show where the decoy is.
+			outer[i].SlotIndex = i
+			if i < len(slots) && !catalog.Fits(outer[i].SizeClass, slots[i]) {
 				return nil, false
 			}
 		}
-		fake := &Object{
-			name: name, typeKey: o.typeKey, baseMass: o.baseMass, slots: o.slots, cargoCapacity: o.cargoCapacity,
-			modules: append(slices.Clone(inner), fitting...),
-		}
-		for _, m := range fake.modules {
-			armed = armed || m.Params.AmmoItem != ""
-		}
-		if o.shotMass() > 0 && !armed {
-			return nil, false // it has been firing, and its hull strength shows that
-		}
+		fake.modules = append(fake.modules, outer...)
 		fake.recompute()
-		cargo, ok := fill(o.attrs.totalMass-fake.attrs.totalMass, armed)
+		cargo, ok := fill(o.attrs.totalMass-fake.attrs.totalMass, ammo)
 		if !ok {
 			return nil, false
 		}
@@ -109,18 +121,27 @@ func (o *Object) falseSelf(rng *rand.Rand) *Object {
 		return fake, fake.looksLike(o)
 	}
 
-	room := max(len(slots)-len(outer), 0)
-	if len(choices) == 0 {
-		room = 0
-	}
+	// The hold must not be fuller than believable. Real ones can be overfull.
+	maxVolume := max(o.capacity(), o.usedVolume())
 	for attempt := range decoyAttempts {
-		fake, ok := build(rng.IntN(room+1), func(mass int64, armed bool) ([]Cargo, bool) {
+		if len(sets) == 0 {
+			break
+		}
+		added := pickSet(rng, sets)
+		off := 0
+		if free := min(idle, room-len(added)); free > 0 {
+			off = rng.IntN(free + 1)
+			for range off {
+				added = append(added, pickModule(rng, stageProps))
+			}
+		}
+		fake, ok := build(added, off, func(mass int64, ammo []string) ([]Cargo, bool) {
 			if attempt >= decoyAttempts/2 {
 				// A small hold that is nearly full leaves few ways to fill it. Then a
 				// weapon without ammunition or a slightly overfull hold has to do.
-				return falseCargo(rng, mass, maxVolume+maxVolume/4+10, false)
+				return falseCargo(rng, mass, maxVolume+maxVolume/4+10, nil)
 			}
-			return falseCargo(rng, mass, maxVolume, armed)
+			return falseCargo(rng, mass, maxVolume, ammo)
 		})
 		if ok && detailsKey(fake.cargo, nil) != detailsKey(o.cargo, nil) &&
 			detailsKey(fake.cargo, fake.modules) != o.lastLie.details {
@@ -128,23 +149,84 @@ func (o *Object) falseSelf(rng *rand.Rand) *Object {
 		}
 	}
 	// No believable hold for this mass. A dull or overfull one still adds up.
-	for added := room; added >= 0; added-- {
-		if fake, ok := build(added, densestCargo); ok {
+	for _, i := range rng.Perm(len(sets)) {
+		if fake, ok := build(sets[i], 0, densestCargo); ok {
 			return fake
 		}
 	}
-	// Only a ship that has fired and has nowhere to show a weapon gets here.
-	fake := &Object{
-		name: name, typeKey: o.typeKey, baseMass: o.baseMass, slots: o.slots, cargoCapacity: o.cargoCapacity,
-		modules: append(slices.Clone(inner), outer...),
-	}
-	for i := range outer {
-		fake.modules[len(inner)+i].SlotIndex = i
-	}
-	fake.recompute()
-	fake.cargo, _ = densestCargo(o.attrs.totalMass-fake.attrs.totalMass, false)
-	fake.recompute()
+	// Nothing draws the same power. It cannot happen with modules from the catalog (see
+	// TestDecoyCanAlwaysBeReplaced); if it does, the power draw is what gives it away.
+	fake, _ := build(nil, 0, densestCargo)
 	return fake
+}
+
+// stageProps are the modules a lie can add: external ones nobody can check.
+var stageProps = func() (out []catalog.Module) {
+	for _, m := range catalog.Modules {
+		if m.SlotKind == "external" && !measurable(m.Params) && m.Params.Decoy == 0 {
+			out = append(out, m)
+		}
+	}
+	return out
+}()
+
+// replacements lists every set of at most room stage props that draws exactly the given
+// power.
+func replacements(draw float64, room int) (sets [][]catalog.Module) {
+	var add func(set []catalog.Module, from int, left float64)
+	add = func(set []catalog.Module, from int, left float64) {
+		if left == 0 {
+			sets = append(sets, slices.Clone(set))
+		}
+		if left <= 0 || len(set) == room {
+			return
+		}
+		for i := from; i < len(stageProps); i++ {
+			add(append(set, stageProps[i]), i, left-stageProps[i].Params.PowerDraw)
+		}
+	}
+	add(nil, 0, draw)
+	return sets
+}
+
+// tierWeight is how often a lie uses a module of a tier: about as often as they are
+// found on real ships.
+func tierWeight(t catalog.Tier) int {
+	switch t {
+	case catalog.TierCommon:
+		return 9
+	case catalog.TierAdvanced:
+		return 3
+	}
+	return 1
+}
+
+func pickModule(rng *rand.Rand, from []catalog.Module) catalog.Module {
+	return pickWeighted(rng, from, func(m catalog.Module) int { return tierWeight(m.Tier) })
+}
+
+func pickSet(rng *rand.Rand, sets [][]catalog.Module) []catalog.Module {
+	return slices.Clone(pickWeighted(rng, sets, func(set []catalog.Module) int {
+		weight := 1
+		for _, m := range set {
+			weight *= tierWeight(m.Tier)
+		}
+		return weight
+	}))
+}
+
+func pickWeighted[T any](rng *rand.Rand, from []T, weight func(T) int) T {
+	total := 0
+	for _, v := range from {
+		total += weight(v)
+	}
+	n := rng.IntN(total)
+	for _, v := range from {
+		if n -= weight(v); n < 0 {
+			return v
+		}
+	}
+	return from[len(from)-1]
 }
 
 // measurable reports whether a module changes something that shows from outside: the
@@ -159,26 +241,7 @@ func (o *Object) looksLike(real *Object) bool {
 	return a.totalMass == b.totalMass && a.maxSpeed == b.maxSpeed &&
 		a.powerProduction == b.powerProduction && a.powerDraw == b.powerDraw &&
 		a.shieldCapacity == b.shieldCapacity && a.shieldRecharge == b.shieldRecharge &&
-		a.jammer == b.jammer && a.decoy == 0
-}
-
-// externalSlots lists the size of each external slot of a hull, by slot index.
-func externalSlots(slots []catalog.Slot) []string {
-	var out []string
-	for _, s := range slots {
-		if s.Kind == "external" {
-			for range s.Count {
-				out = append(out, s.Size)
-			}
-		}
-	}
-	return out
-}
-
-// fits reports whether a module of the given size goes into a slot of the given size.
-func fits(module, slot string) bool {
-	const order = "SNBHM"
-	return strings.Index(order, module) <= strings.Index(order, slot)
+		a.armour == b.armour && a.jammer == b.jammer && a.decoy == 0
 }
 
 // detailsKey describes a hold and a fitting, to tell two lies apart.
@@ -187,26 +250,39 @@ func detailsKey(cargo []Cargo, modules []Module) string {
 	for _, c := range cargo {
 		quantity[c.Item] += c.Quantity
 	}
-	var parts []string
-	for _, it := range catalog.Items {
-		parts = append(parts, it.Key+"="+strconv.FormatInt(quantity[it.Key], 10))
+	var parts, keys []string
+	for item, n := range quantity {
+		if n > 0 {
+			parts = append(parts, item+"="+strconv.FormatInt(n, 10))
+		}
 	}
-	var keys []string
 	for _, m := range modules {
 		keys = append(keys, m.Key)
 	}
+	slices.Sort(parts)
 	slices.Sort(keys)
 	return strings.Join(append(parts, keys...), " ")
 }
 
 func cargoOf(it catalog.Item, quantity int64) Cargo {
-	return Cargo{Item: it.Key, Name: it.Name, UnitMass: it.Mass, UnitVolume: it.Volume, Quantity: quantity}
+	return Cargo{Item: it.Key, Name: it.Name, Category: it.Category, UnitMass: it.Mass, UnitVolume: it.Volume, Quantity: quantity}
 }
 
-// falseCargo makes up a hold of exactly the given mass that takes at most maxVolume.
-// An armed ship carries ammunition. The quantities are as round as the mass allows,
-// since real ones usually are.
-func falseCargo(rng *rand.Rand, mass, maxVolume int64, armed bool) ([]Cargo, bool) {
+// spareShare is how many false holds contain a spare module: one in this many.
+const spareShare = 3
+
+// falseSpares are the modules a false hold can contain: a lie should not make anybody
+// think of decoys.
+var falseSpares = slices.DeleteFunc(slices.Clone(catalog.Modules), func(m catalog.Module) bool { return m.Params.Decoy > 0 })
+
+// itemDensity is the mass per volume that a mixed load of items easily reaches.
+const itemDensity = 2
+
+// falseCargo makes up a hold of exactly the given mass that takes at most maxVolume. It
+// contains every item of ammo, for the weapons the lie shows, and sometimes spare
+// modules: one now and then, more if the mass is too much for items alone, which only a
+// hold with modules in it can reach. The quantities are as round as the mass allows, since real ones usually are.
+func falseCargo(rng *rand.Rand, mass, maxVolume int64, ammo []string) ([]Cargo, bool) {
 	if mass < 0 {
 		return nil, false
 	}
@@ -217,12 +293,34 @@ func falseCargo(rng *rand.Rand, mass, maxVolume int64, armed bool) ([]Cargo, boo
 		for range 20 {
 			items := slices.Clone(catalog.Items)
 			rng.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
-			items = items[:1+rng.IntN(3)]
-			if armed && !slices.ContainsFunc(items, func(it catalog.Item) bool { return it.Category == "ammunition" }) {
-				continue
-			}
+			slices.SortStableFunc(items, func(a, b catalog.Item) int { // ammunition first
+				return cmp.Compare(btoi(slices.Contains(ammo, b.Key)), btoi(slices.Contains(ammo, a.Key)))
+			})
+			items = items[:max(len(ammo), 1+rng.IntN(3))]
+			rng.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+
 			var cargo []Cargo
 			rest, volume := mass, int64(0)
+			spares := btoi(rng.IntN(spareShare) == 0)
+			for tries := 0; tries < 30 && (spares > 0 || rest > itemDensity*(maxVolume-volume)); tries++ {
+				m := pickModule(rng, falseSpares)
+				room := maxVolume - volume
+				known := slices.ContainsFunc(cargo, func(c Cargo) bool { return c.Item == m.Key })
+				if known || m.Mass >= rest || m.Volume > room {
+					continue
+				}
+				n := int64(1)
+				if rest > itemDensity*room { // only what is dense enough helps, and several of it
+					if m.Mass*room < rest*m.Volume {
+						continue
+					}
+					n += rng.Int64N(min((rest-1)/m.Mass, room/m.Volume, 4))
+				}
+				cargo = append(cargo, spareModule(m, n))
+				rest, volume = rest-n*m.Mass, volume+n*m.Volume
+				spares = 0
+			}
+			full := len(cargo) + len(items)
 			for i, it := range items {
 				most := rest / it.Mass
 				quantity := most
@@ -236,7 +334,7 @@ func falseCargo(rng *rand.Rand, mass, maxVolume int64, armed bool) ([]Cargo, boo
 				volume += quantity * it.Volume
 				cargo = append(cargo, cargoOf(it, quantity))
 			}
-			if rest == 0 && len(cargo) == len(items) && volume <= maxVolume {
+			if rest == 0 && len(cargo) == full && volume <= maxVolume {
 				rng.Shuffle(len(cargo), func(i, j int) { cargo[i], cargo[j] = cargo[j], cargo[i] })
 				return cargo, true
 			}
@@ -245,9 +343,16 @@ func falseCargo(rng *rand.Rand, mass, maxVolume int64, armed bool) ([]Cargo, boo
 	return nil, false
 }
 
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // densestCargo fills the mass with the item that takes the least room, and the rest
 // with one that weighs 1 per unit.
-func densestCargo(mass int64, _ bool) ([]Cargo, bool) {
+func densestCargo(mass int64, _ []string) ([]Cargo, bool) {
 	if mass < 0 {
 		return nil, false
 	}
